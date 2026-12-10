@@ -1,0 +1,106 @@
+---
+# Identity model: every node resolves users from the same directory
+# (LDAP via SSSD, joined manually). This role never copies passwd/shadow
+# databases and never modifies existing accounts; it checks consistency and
+# creates explicitly listed local accounts that are missing.
+- name: Look up directory users that must resolve identically
+  ansible.builtin.command: getent passwd {{ item.name }}
+  loop: "{{ cluster_identity_checks }}"
+  register: users_passwd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Check directory users resolve with the expected UID
+  ansible.builtin.assert:
+    that:
+      - item.rc == 0
+      - item.stdout.split(':')[2] | int == item.item.uid
+    fail_msg: >-
+      User {{ item.item.name }} does not resolve to UID {{ item.item.uid }} on
+      {{ inventory_hostname }} (getent: '{{ item.stdout }}'). Join the host to
+      the site directory (SSSD) before deploying; see docs/adding-nodes.md.
+    quiet: true
+  loop: "{{ users_passwd.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Look up groups that must resolve identically
+  ansible.builtin.command: getent group {{ item.name }}
+  loop: "{{ cluster_group_checks }}"
+  register: users_group
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Check groups resolve with the expected GID
+  ansible.builtin.assert:
+    that:
+      - item.rc == 0
+      - item.stdout.split(':')[2] | int == item.item.gid
+    fail_msg: "Group {{ item.item.name }} does not resolve to GID {{ item.item.gid }} on {{ inventory_hostname }}."
+    quiet: true
+  loop: "{{ users_group.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Look up local groups
+  ansible.builtin.command: getent group {{ item.name }}
+  loop: "{{ cluster_local_groups }}"
+  register: users_local_group
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse local groups that exist with another GID
+  ansible.builtin.assert:
+    that: item.rc != 0 or item.stdout.split(':')[2] | int == item.item.gid
+    fail_msg: "Group {{ item.item.name }} exists with a different GID on {{ inventory_hostname }}; fix manually."
+    quiet: true
+  loop: "{{ users_local_group.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Create missing local groups
+  ansible.builtin.group:
+    name: "{{ item.item.name }}"
+    gid: "{{ item.item.gid }}"
+    local: true
+  loop: "{{ users_local_group.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: item.rc != 0
+
+- name: Look up local users
+  ansible.builtin.command: getent passwd {{ item.name }}
+  loop: "{{ cluster_local_users }}"
+  register: users_local_user
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse local users that exist with another UID
+  ansible.builtin.assert:
+    that: item.rc != 0 or item.stdout.split(':')[2] | int == item.item.uid
+    fail_msg: "User {{ item.item.name }} exists with a different UID on {{ inventory_hostname }}; fix manually."
+    quiet: true
+  loop: "{{ users_local_user.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+# Home directories live on the shared /home, so they are never created here.
+- name: Create missing local users (without home directory)
+  ansible.builtin.user:
+    name: "{{ item.item.name }}"
+    uid: "{{ item.item.uid }}"
+    group: "{{ item.item.group }}"
+    comment: "{{ item.item.comment | default(omit) }}"
+    shell: "{{ item.item.shell | default('/bin/bash') }}"
+    home: "/home/{{ item.item.name }}"
+    create_home: false
+    password: "!"
+    local: true
+  loop: "{{ users_local_user.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: item.rc != 0

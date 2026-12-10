@@ -1,0 +1,32 @@
+---
+- name: Create /etc/cluster
+  ansible.builtin.file:
+    path: /etc/cluster
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install CLI configuration
+  ansible.builtin.template:
+    src: cluster.conf.j2
+    dest: /etc/cluster/cluster.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install cluster CLI
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../scripts/cluster"
+    dest: "{{ cluster_cli_prefix }}/bin/cluster"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install CLI command names
+  ansible.builtin.file:
+    src: cluster
+    dest: "{{ cluster_cli_prefix }}/bin/{{ item }}"
+    state: link
+    force: true
+  loop: [cluster-status, cluster-run, cluster-submit, cluster-job, cluster-claude]

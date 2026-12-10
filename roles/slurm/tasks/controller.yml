@@ -1,0 +1,14 @@
+---
+- name: Create slurmctld state directory
+  ansible.builtin.file:
+    path: /var/lib/slurm/slurmctld
+    state: directory
+    owner: slurm
+    group: slurm
+    mode: "0750"
+
+- name: Ensure slurmctld is running
+  ansible.builtin.service:
+    name: slurmctld
+    state: started
+    enabled: true

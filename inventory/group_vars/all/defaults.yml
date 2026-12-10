@@ -1,0 +1,130 @@
+---
+# Defaults for every host. Put your site's values in
+# inventory/group_vars/all/site.yml (git-ignored, see inventory/site.example.yml):
+# it is read after this file and overrides it.
+
+# ---------------------------------------------------------------- general
+# Slurm's ClusterName. Choose it once: slurmctld stores it in its state.
+cluster_name: fishnet
+
+# Cluster LAN. Used for documentation and the Slurm firewall allow-list
+# (individual host addresses are always allowed; this adds the subnet only
+# when cluster_firewall_allow_subnet is true).
+cluster_network_cidr: 192.168.1.0/24
+cluster_firewall_allow_subnet: false
+
+# Only Debian 13 (trixie) is supported/tested. Other Debian releases may work
+# but must ship the same Slurm major version on every node.
+cluster_supported_distributions: [Debian]
+cluster_supported_major_versions: ["13"]
+
+# Install chrony when no time synchronisation service is active.
+cluster_manage_timesync: true
+
+# Names given to enrolled nodes (scripts/enroll-node): each new desktop gets
+# a random name not yet used by a host in the inventory. Empty = the fish
+# list in names/fish.txt; set a list here to use your own names instead.
+# Re-enrolling a known address keeps its name. Lowercase, digits and '-'.
+cluster_node_names: []
+
+# ---------------------------------------------------------------- identity
+# Users and groups come from the site directory (LDAP via SSSD) on every
+# node. With cluster_sssd_copy, compute nodes get the controller's SSSD
+# configuration (plain LDAP only; AD/IPA/keytab setups need a manual join,
+# see docs/adding-nodes.md). Ansible then checks that these accounts
+# resolve to the same IDs everywhere.
+cluster_sssd_copy: true
+# Set them in site.yml: `make verify` needs at least one user.
+cluster_identity_checks: []
+#  - {name: alice, uid: 10001}
+cluster_group_checks: []
+#  - {name: researchers, gid: 10000}
+
+# Local (non-directory) accounts that must exist with fixed IDs on every
+# node. Created only when missing; an existing account with a different
+# UID/GID makes the play fail instead of being modified.
+cluster_local_groups: []
+#  - {name: aurora, gid: 2001}
+cluster_local_users: []
+#  - {name: aurora, uid: 1001, group: aurora, comment: "Aurora", shell: /bin/bash}
+
+# Group whose members may create directories in /projects and /shared.
+cluster_shared_group: users
+
+# ---------------------------------------------------------------- storage
+cluster_nfs_enabled: true
+# Exports from the controller. `create: true` creates the directory on the
+# server if missing (never changes an existing directory's mode/owner).
+# `mount` is where compute nodes mount it (default: the same path). The
+# shared /home goes to /fishnet/home so a desktop keeps its own /home: during a
+# job, /home/<user> on the node is a link to /fishnet/home/<user> (Slurm
+# prolog), so jobs see the same paths as on the controller.
+cluster_nfs_exports:
+  - {path: /home, mount: /fishnet/home, create: false}
+  - {path: /projects, create: true, owner: root, group: "{{ cluster_shared_group }}", mode: "3775"}
+  - {path: /shared, create: true, owner: root, group: "{{ cluster_shared_group }}", mode: "3775"}
+cluster_nfs_export_options: "rw,sync,no_subtree_check,root_squash,sec=sys"
+cluster_nfs_mount_options: "nfsvers=4.2,hard,noatime,_netdev,x-systemd.mount-timeout=60"
+# Entries a client mount point may contain and still count as "empty".
+cluster_nfs_ignorable_entries: [lost+found]
+
+# Directories below /shared created by the controller.
+cluster_shared_subdirs:
+  - {path: /shared/logs, mode: "1777"}   # per-user batch logs (/shared/logs/$USER, 0700)
+  - {path: /shared/tmp, mode: "1777"}    # per-user session dirs (cluster-claude)
+
+# cluster-run/cluster-submit refuse new jobs when the filesystem of the
+# working directory or of /shared/logs has less free space than this, and
+# `make verify` fails below it. When the exports live on the controller's
+# root volume, a full /shared means a full / there. 0 disables the check.
+cluster_min_free_gb: 20
+
+# Node-local scratch (every compute node). Files untouched for
+# cluster_scratch_max_age are removed by systemd-tmpfiles.
+cluster_scratch_dir: /scratch
+cluster_scratch_max_age: 7d
+
+# ---------------------------------------------------------------- slurm
+slurm_controller_host: "{{ groups['controller'][0] }}"
+slurm_slurmctld_port: 6817
+slurm_slurmd_port: 6818
+slurm_srun_port_range: "60001-63000"
+
+slurm_default_mem_per_cpu_mb: 2048
+slurm_default_time: "01:00:00"
+slurm_max_time: "7-00:00:00"
+# Completed jobs stay visible to scontrol for this many seconds (no slurmdbd).
+slurm_min_job_age: 3600
+
+# Partitions. `nodes: all` = every compute node; otherwise nodes are
+# selected by their `slurm_partitions_member` host variable. Empty partitions are
+# omitted from slurm.conf.
+slurm_partitions:
+  - {name: desktops, default: true, max_time: "{{ slurm_max_time }}"}
+  - {name: all, nodes: all, max_time: "{{ slurm_max_time }}"}
+  # A big-node partition can be added later, e.g. if a server becomes a
+  # compute node:  - {name: bignode, max_time: "{{ slurm_max_time }}"}
+
+# cgroup enforcement (cgroup v2). ConstrainCores needs the cpuset controller.
+slurm_cgroup_constrain_cores: true
+slurm_cgroup_constrain_ram: true
+slurm_cgroup_ignore_systemd: false   # only for containers without systemd scopes
+
+# ---------------------------------------------------------------- firewall
+# Adds a self-contained nftables table that drops Slurm traffic from
+# non-cluster sources. It never opens ports other tables block.
+cluster_firewall_enabled: true
+
+# ---------------------------------------------------------------- admin page
+# http://<controller cluster_ip>:<port>/ : nodes, jobs, partitions, fish names,
+# with actions (drain/resume, cancel/hold/release/requeue, open/close).
+# No login: reachable from the cluster LAN only (plus extra networks).
+cluster_admin_ui: true
+cluster_admin_port: 8090
+cluster_admin_extra_networks: []    # e.g. [100.64.0.0/10] for Tailscale peers
+cluster_admin_host_names: []        # other names the page is opened under
+
+# ---------------------------------------------------------------- cli / claude
+cluster_cli_prefix: /usr/local
+cluster_claude_integration: true
+cluster_claude_managed_dir: /etc/claude-code

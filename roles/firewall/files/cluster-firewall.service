@@ -1,0 +1,16 @@
+# Managed by Ansible (compute-cluster). Loads only the "inet cluster_fw"
+# nftables table; other tables are left untouched.
+[Unit]
+Description=Compute cluster nftables table (Slurm port allow-list)
+After=network-pre.target
+Before=slurmd.service slurmctld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/cluster/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/cluster/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet cluster_fw
+
+[Install]
+WantedBy=multi-user.target

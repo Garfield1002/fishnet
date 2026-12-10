@@ -1,0 +1,13 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Served at {{ cluster_admin_url }}setup. Generated from scripts/node-setup.sh
+# with this cluster's settings, all public (an address, host and deploy
+# public keys, a path).
+CONTROLLER_NAME={{ inventory_hostname | quote }}
+CONTROLLER_IP={{ cluster_ip | quote }}
+CLUSTER_CIDR={{ cluster_network_cidr | quote }}
+CONTROLLER_HOSTKEY={{ admin_ui_hostkey | quote }}
+REPO_DIR={{ admin_ui_repo_dir | quote }}
+ADMIN_URL={{ cluster_admin_url | quote }}
+DEPLOY_PUBKEY={{ admin_ui_deploy_pubkey | quote }}
+{{ lookup('file', role_path ~ '/../../scripts/node-setup.sh').split('\n', 1)[1] }}

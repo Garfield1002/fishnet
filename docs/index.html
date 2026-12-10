@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fishnet — a Slurm cluster made of desktops</title>
+<meta name="description" content="fishnet turns an existing Linux server and ordinary Debian desktops into a Slurm cluster, one command per desktop. Ansible, Slurm, NFS, an admin page, and Claude Code integration.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#10151c; --wash:#19212c; --code-bg:#151c26; --dot:#1f2833; --hair:#2b3645;
+  --ink:#e9eef5; --soft:#c2cedd; --muted:#95a4b7; --link:#7dd9b3;
+  --hub:#ff8a7a; --node:#8fabf1; --store:#f2c46d; --agent:#c39af5;
+  --serif:"Newsreader","Iowan Old Style",Georgia,serif;
+  --mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);background-image:radial-gradient(var(--dot) 1px,transparent 1.2px);background-size:22px 22px;
+  color:var(--ink);font:18.5px/1.6 var(--serif);-webkit-font-smoothing:antialiased;padding:0 18px 96px}
+a{color:inherit;text-decoration-color:var(--link);text-decoration-thickness:1.5px;text-underline-offset:3px}
+a:hover{color:var(--link)}
+:focus-visible{outline:2px solid var(--link);outline-offset:3px;border-radius:2px}
+main{max-width:900px;margin:0 auto}
+nav{display:flex;gap:20px;justify-content:flex-end;padding:18px 0;font:14px var(--mono)}
+nav a{text-decoration:none;color:var(--muted)}
+nav a:hover{color:var(--link)}
+header{padding:56px 0 24px}
+h1{font-size:clamp(44px,9vw,76px);line-height:1;margin:0 0 18px;letter-spacing:-.02em;display:flex;align-items:center;gap:16px}
+h1 svg{flex:none;color:var(--link)}
+.lede{font-size:clamp(20px,3vw,25px);color:var(--soft);max-width:700px;margin:0}
+h2{font-size:28px;margin:64px 0 16px}
+p{max-width:700px}
+.cmd{position:relative;margin:28px 0 0;background:var(--code-bg);border:1px solid var(--hair);border-radius:10px;padding:18px 20px;
+  font:15px/1.7 var(--mono);overflow-x:auto;white-space:pre}
+.cmd .c{color:var(--muted)}
+.cmd .p{color:var(--link);user-select:none}
+code{font-family:var(--mono);font-size:.82em;background:var(--code-bg);padding:.08em .32em;border-radius:3px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.card{background:var(--wash);border:1px solid var(--hair);border-radius:12px;padding:18px 20px}
+.card h3{margin:0 0 6px;font-size:19px;display:flex;align-items:center;gap:8px}
+.card p{margin:0;color:var(--soft);font-size:16.5px}
+.sw{width:10px;height:10px;border-radius:50%;flex:none}
+ol.steps{counter-reset:s;list-style:none;padding:0;margin:0;max-width:700px}
+ol.steps li{counter-increment:s;position:relative;padding:0 0 18px 48px}
+ol.steps li::before{content:counter(s);position:absolute;left:0;top:2px;width:30px;height:30px;border-radius:50%;
+  border:1.5px solid var(--link);color:var(--link);font:600 14px/27px var(--mono);text-align:center}
+ol.steps b{display:block}
+.docs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;padding:0;list-style:none}
+.docs a{display:block;text-decoration:none;background:var(--wash);border:1px solid var(--hair);border-radius:10px;padding:14px 18px;height:100%}
+.docs a:hover{border-color:var(--link);color:var(--ink)}
+.docs b{display:block}
+.docs span{color:var(--muted);font-size:15.5px}
+footer{margin-top:72px;color:var(--muted);font-size:15px;border-top:1px solid var(--hair);padding-top:18px}
+</style>
+</head>
+<body>
+<main>
+<nav>
+  <a href="site/cluster.html">Overview</a>
+  <a href="#docs">Docs</a>
+  <a href="https://github.com/Garfield1002/fishnet">GitHub</a>
+</nav>
+
+<header>
+  <h1><svg width="64" height="64" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M4 16c4-6 10-8 15-7l6-5v7c2 1.5 3 3 3 5s-1 3.5-3 5v7l-6-5c-5 1-11-1-15-7zm19-1.5a1.5 1.5 0 1 0 0-.01z"/></svg>fishnet</h1>
+  <p class="lede">Turn an existing Linux server and a handful of ordinary Debian desktops into a Slurm cluster, with one command per desktop.</p>
+  <div class="cmd"><span class="c"># on a fresh Debian 13 desktop, as root</span>
+<span class="p">$ </span>wget -qO- http://&lt;controller&gt;:8090/setup | sh
+
+<span class="c"># then, from any node</span>
+<span class="p">$ </span>cluster-run --cpus 8 --mem 16G -- python experiment.py</div>
+</header>
+
+<h2>What you get</h2>
+<div class="grid">
+  <div class="card"><h3><span class="sw" style="background:var(--hub)"></span>Your server stays yours</h3>
+    <p>The existing server becomes the Slurm controller and NFS server. It runs no jobs, and nothing that already runs on it is touched.</p></div>
+  <div class="card"><h3><span class="sw" style="background:var(--node)"></span>Desktops stay desktops</h3>
+    <p>Each desktop keeps its own <code>/home</code>, its users and a reserved slice of CPU and memory. Slurm gets the rest.</p></div>
+  <div class="card"><h3><span class="sw" style="background:var(--link)"></span>One command per node</h3>
+    <p>A setup script prepares the desktop, an administrator approves it with their password, and Ansible deploys it. Each node gets a fish name.</p></div>
+  <div class="card"><h3><span class="sw" style="background:var(--store)"></span>Same paths everywhere</h3>
+    <p><code>/home</code>, <code>/projects</code> and <code>/shared</code> over NFSv4. Jobs see the controller's paths, and with <code>cluster-run</code> also your local sockets and ports.</p></div>
+  <div class="card"><h3><span class="sw" style="background:var(--hub)"></span>An admin page</h3>
+    <p>Nodes, jobs, partitions and free capacity at a glance. Drain, resume, cancel or requeue from the browser.</p></div>
+  <div class="card"><h3><span class="sw" style="background:var(--agent)"></span>Built for agents</h3>
+    <p>Claude Code gets a skill and a launcher, so coding agents send heavy builds, tests and experiments to the cluster on their own.</p></div>
+</div>
+
+<h2>Getting started</h2>
+<ol class="steps">
+  <li><b>Clone it on the server</b>Install Ansible with pipx, then run <code>make deps</code>.</li>
+  <li><b>Describe your site</b>Copy <code>inventory/hosts.example.yml</code> and <code>inventory/site.example.yml</code>, then set the controller, the LAN and the accounts. These files are git-ignored.</li>
+  <li><b>Deploy the controller</b>Run <code>make check</code>, then <code>make deploy</code>. This sets up Slurm, NFS, the firewall table, the CLI, the admin page and the setup script.</li>
+  <li><b>Add desktops</b>On each fresh Debian 13 desktop, run the one-line setup as root. A reboot afterwards finishes it.</li>
+</ol>
+<p>The <a href="https://github.com/Garfield1002/fishnet#readme">README</a> walks through every step, including what each step changes on your machines.</p>
+
+<h2 id="docs">Documentation</h2>
+<ul class="docs">
+  <li><a href="site/cluster.html"><b>Illustrated overview</b><span>Every role, file and design decision, with diagrams and an in-page source viewer.</span></a></li>
+  <li><a href="architecture.html"><b>Architecture</b><span>Hosts, partitions, storage, ports and the reasons behind them.</span></a></li>
+  <li><a href="adding-nodes.html"><b>Adding nodes</b><span>The one-command setup, the manual route, and draining and removing nodes.</span></a></li>
+  <li><a href="security.html"><b>Security</b><span>The trust model, the admin page and the known limitations.</span></a></li>
+  <li><a href="troubleshooting.html"><b>Troubleshooting</b><span>Symptoms, checks, fixes and rollback.</span></a></li>
+</ul>
+
+<footer>fishnet is MIT-licensed. Node names come from the Fish theme of <a href="https://github.com/apertamono/nerdy-naming-schemes">nerdy-naming-schemes</a>.</footer>
+</main>
+</body>
+</html>

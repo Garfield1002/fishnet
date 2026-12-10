@@ -1,0 +1,68 @@
+---
+# Mounts the controller's exports at their `mount` path (default: the same
+# path; the shared /home goes to /fishnet/home, leaving the node's own /home
+# alone). A mount point that already contains data is never mounted over:
+# the play stops instead.
+- name: Commit /etc before installing nfs-common
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "nfs-common"
+
+- name: Install NFS client
+  ansible.builtin.apt:
+    name: nfs-common
+    state: present
+
+- name: Read current mounts
+  ansible.builtin.command: findmnt -rn -o TARGET,SOURCE
+  register: nfs_client_mounts
+  changed_when: false
+  check_mode: false
+
+- name: Create mount points
+  ansible.builtin.file:
+    path: "{{ item.mount | default(item.path) }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ cluster_nfs_exports }}"
+  when: >-
+    ((item.mount | default(item.path)) ~ ' ' ~ slurm_controller_host ~ ':' ~ item.path)
+    not in nfs_client_mounts.stdout_lines
+
+- name: List mount point contents
+  ansible.builtin.find:
+    paths: "{{ item.mount | default(item.path) }}"
+    file_type: any
+    hidden: true
+    recurse: false
+  loop: "{{ cluster_nfs_exports }}"
+  register: nfs_client_contents
+
+- name: Refuse to mount over populated directories
+  ansible.builtin.assert:
+    that: >-
+      ((item.item.mount | default(item.item.path)) ~ ' ' ~ slurm_controller_host ~ ':' ~ item.item.path) in nfs_client_mounts.stdout_lines
+      or (item.files | map(attribute='path') | map('basename') | reject('in', cluster_nfs_ignorable_entries) | list | length == 0)
+    fail_msg: >-
+      {{ item.item.mount | default(item.item.path) }} on {{ inventory_hostname }} is not empty
+      ({{ item.files | map(attribute='path') | map('basename') | list | sort | join(', ') }}).
+      Mounting the shared {{ item.item.path }} there would hide this data. Move it
+      away first and re-run.
+    quiet: true
+  loop: "{{ nfs_client_contents.results }}"
+  loop_control:
+    label: "{{ item.item.mount | default(item.item.path) }}"
+
+- name: Mount shared filesystems
+  ansible.posix.mount:
+    path: "{{ item.mount | default(item.path) }}"
+    src: "{{ slurm_controller_host }}:{{ item.path }}"
+    fstype: nfs4
+    opts: "{{ cluster_nfs_mount_options }}"
+    state: mounted
+    backup: true
+  loop: "{{ cluster_nfs_exports }}"

@@ -1,0 +1,45 @@
+---
+# Read-only discovery. Changes nothing (all tasks are read-only commands).
+# Writes one report per host to discovery/<host>.txt on the control machine.
+- name: Discover existing environment
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Collect read-only information
+      ansible.builtin.shell: |
+        set +e
+        run() { echo "### $*"; "$@" 2>&1; echo; }
+        run cat /etc/os-release
+        run uname -r
+        run stat -fc %T /sys/fs/cgroup
+        run cat /sys/fs/cgroup/cgroup.controllers
+        run lscpu
+        run free -h
+        run lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,ROTA
+        run findmnt -t ext4,xfs,btrfs,nfs,nfs4,zfs
+        run ls -ln /home
+        run grep -v '^#' /etc/nsswitch.conf
+        run systemctl is-active sssd chrony systemd-timesyncd nfs-server slurmctld slurmd munge
+        run ip -br addr
+        run ss -ltnp
+        run nft list ruleset
+        run cat /etc/exports
+        run ls /etc/exports.d
+        run apt-cache policy slurm-wlm slurmd slurmctld munge
+        run ls -la /etc/claude-code
+        run uptime
+      args:
+        executable: /bin/bash
+      register: discover_out
+      changed_when: false
+      check_mode: false
+
+    - name: Save report on the control machine
+      ansible.builtin.copy:
+        content: "{{ discover_out.stdout }}\n"
+        dest: "{{ playbook_dir }}/../discovery/{{ inventory_hostname }}.txt"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      check_mode: false

@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+# All login sessions together (desktop user, ssh, Claude Code) are limited so
+# they cannot take memory Slurm gave to jobs. Sizes: compute_user_slice_* in
+# inventory/group_vars/compute.yml.
+[Slice]
+MemoryAccounting=yes
+MemoryHigh={{ compute_user_slice_memory_high_mb }}M
+MemoryMax={{ compute_user_slice_memory_max_mb }}M

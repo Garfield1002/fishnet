@@ -1,0 +1,1613 @@
+#!/usr/bin/env python3
+"""Thin, documented wrappers around standard Slurm commands.
+
+Installed once as /usr/local/bin/cluster, with these names as symlinks:
+
+  cluster-status   cluster overview (nodes, partitions, your jobs)
+  cluster-run      run a command synchronously in an allocation (srun)
+  cluster-submit   submit a command as a background batch job (sbatch)
+  cluster-job      inspect / wait for / read logs of / cancel jobs
+  cluster-claude   start Claude Code with a private shared session directory
+
+`cluster <subcommand> ...` works as well. Run any command with --help.
+
+Exit codes: cluster-run returns the remote command's exit code; 125 means
+the wrapper itself (or Slurm submission) failed before the command ran.
+Only the Python standard library is used.
+"""
+
+import argparse
+import base64
+import glob
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+
+CONF_PATH = os.environ.get("CLUSTER_CONF", "/etc/cluster/cluster.conf")
+WRAPPER_ERROR = 125
+
+DEFAULTS = {
+    "CLUSTER_SHARED_PATHS": "/home /projects /shared",
+    # MOUNT=PATH: shared PATH is mounted at MOUNT on this host (a desktop
+    # node mounts the controller's /home at /fishnet/home).
+    "CLUSTER_SHARED_MOUNTS": "",
+    # cluster-run forwards your local sockets and localhost ports into the job (0 = off).
+    "CLUSTER_FORWARD": "1",
+    "CLUSTER_NODE_LOCAL_PATHS": "/tmp /var/tmp /dev/shm /run /scratch",
+    "CLUSTER_LOG_DIR": "/shared/logs",
+    "CLUSTER_SESSION_ROOT": "/shared/tmp",
+    "CLUSTER_DEFAULT_CPUS": "1",
+    "CLUSTER_DEFAULT_MEM": "2G",
+    "CLUSTER_RUN_DEFAULT_TIME": "01:00:00",
+    "CLUSTER_SUBMIT_DEFAULT_TIME": "04:00:00",
+    # Refuse new jobs when the shared filesystem has less free space (0 = off).
+    "CLUSTER_MIN_FREE_GB": "20",
+    "CLUSTER_EXPORT_VARS": "PATH HOME USER LOGNAME SHELL LANG LANGUAGE LC_ALL "
+    "LC_CTYPE TERM TZ VIRTUAL_ENV CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONPATH "
+    "LD_LIBRARY_PATH CLUSTER_SESSION_DIR",
+}
+# Variables that look like credentials are never exported implicitly.
+SECRET_RE = re.compile(r"(TOKEN|SECRET|PASSW|API_?KEY|_KEY$|CREDENTIAL|^AWS_|^ANTHROPIC_|^CLAUDE_CODE_OAUTH)", re.I)
+THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+ACTIVE_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED",
+                 "REQUEUED", "RESIZING", "SIGNALING", "STAGE_OUT", "STOPPED"}
+PROG = "cluster"
+
+
+# ------------------------------------------------------------------ helpers
+
+def load_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                conf[key.strip()] = " ".join(shlex.split(value))
+    except FileNotFoundError:
+        pass
+    return conf
+
+
+def die(msg, code=WRAPPER_ERROR):
+    print(f"{PROG}: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"{PROG}: warning: {msg}", file=sys.stderr)
+
+
+def need(cmd):
+    if shutil.which(cmd) is None:
+        die(f"'{cmd}' not found; is this host a cluster node (Slurm client installed)?")
+
+
+def slurm(args, check=True):
+    """Run a Slurm command, return stdout. Never goes through a shell."""
+    need(args[0])
+    p = subprocess.run(args, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        die(f"{shlex.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
+    return p
+
+
+def under(path, prefixes):
+    path = os.path.realpath(path)
+    for pre in prefixes:
+        pre = pre.rstrip("/") or "/"
+        if path == pre or path.startswith(pre + "/"):
+            return True
+    return False
+
+
+def user():
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def private_dir(path):
+    """Create path (0700), or accept it only if it is a real directory we own.
+
+    The parents (/shared/logs, /shared/tmp) are world-writable, so another
+    user could pre-create our directory, or a symlink, and then read or
+    replace what we write there.
+    """
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+    except OSError as e:
+        die(f"cannot create {path}: {e}")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        die(f"{path} is not a directory owned by you (another user's directory or a symlink); "
+            "refusing to use it. Ask a cluster administrator to remove it.")
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
+def is_private_dir(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
+def check_free_space(paths, conf):
+    """Refuse to start work that writes to a nearly full shared filesystem."""
+    try:
+        min_gb = float(conf["CLUSTER_MIN_FREE_GB"])
+    except ValueError:
+        min_gb = 0
+    if min_gb <= 0:
+        return
+    for path in paths:
+        try:
+            st = os.statvfs(path)
+        except OSError:
+            continue
+        free_gb = st.f_bavail * st.f_frsize / 1024 ** 3
+        if free_gb < min_gb:
+            die(f"only {free_gb:.1f} GB free on the filesystem of {path} (minimum {min_gb:g} GB); "
+                "free some space or ask a cluster administrator")
+
+
+def parse_kv_line(line):
+    """Parse 'Key=Value Key2=Value2' (scontrol -o output)."""
+    out = {}
+    for tok in re.findall(r"(\w[\w/:]*)=(\S*)", line):
+        out.setdefault(tok[0], tok[1])
+    return out
+
+
+# --------------------------------------------------------- shared run/submit
+
+def add_resource_args(p, conf, default_time):
+    p.add_argument("-c", "--cpus", type=int, default=int(conf["CLUSTER_DEFAULT_CPUS"]),
+                   help="CPUs for the command (default %(default)s)")
+    p.add_argument("-m", "--mem", default=conf["CLUSTER_DEFAULT_MEM"],
+                   help="memory, e.g. 512M, 8G (default %(default)s)")
+    p.add_argument("-t", "--time", default=default_time,
+                   help="time limit, e.g. 30:00, 02:00:00, 1-00:00:00 (default %(default)s)")
+    p.add_argument("-p", "--partition", help="Slurm partition (default: the cluster default, 'desktops')")
+    p.add_argument("-w", "--nodelist", help="run on these node(s), e.g. desktop01")
+    p.add_argument("-x", "--exclude", help="never use these node(s)")
+    p.add_argument("-J", "--job-name", help="job name (default: command name)")
+    p.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]",
+                   help="also pass this environment variable (repeatable)")
+    p.add_argument("-C", "--chdir", help="working directory on the node (default: current directory)")
+    p.add_argument("--allow-local-paths", action="store_true",
+                   help="do not refuse arguments that reference node-local paths")
+    p.add_argument("--dry-run", action="store_true", help="print the Slurm command instead of running it")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- command [args...]")
+
+
+def get_command(args, parser):
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        parser.error("no command given (use: -- command args...)")
+    if cmd[0].startswith("-"):
+        parser.error(f"command may not start with '-': {cmd[0]!r}")
+    return cmd
+
+
+def check_resources(args):
+    if args.cpus < 1:
+        die("--cpus must be >= 1")
+    if not re.fullmatch(r"[1-9]\d*[KMGT]?", args.mem, re.I):
+        # --mem=0 would mean "all memory of the node" to Slurm.
+        die(f"--mem '{args.mem}' is invalid; use e.g. 512M or 8G (0 is not allowed)")
+    if not re.fullmatch(r"[0-9:-]+|UNLIMITED|INFINITE", args.time, re.I):
+        die(f"--time '{args.time}' is invalid; use e.g. 30:00 or 02:00:00")
+
+
+def controller_path(path, conf):
+    """The path on the controller of a path on this host (see CLUSTER_SHARED_MOUNTS)."""
+    path = os.path.realpath(path)
+    for pair in conf["CLUSTER_SHARED_MOUNTS"].split():
+        mount, _, orig = pair.partition("=")
+        mount = mount.rstrip("/")
+        if mount and orig and (path == mount or path.startswith(mount + "/")):
+            return orig.rstrip("/") + path[len(mount):]
+    return path
+
+
+def workdir(args, conf):
+    shared = conf["CLUSTER_SHARED_PATHS"].split()
+    wd = controller_path(args.chdir or os.getcwd(), conf)
+    if not under(wd, shared):
+        die(f"working directory {wd} is not on shared storage ({' '.join(shared)}), so it does "
+            "not exist on compute nodes. cd into /home, /projects or /shared, or pass --chdir.")
+    return wd
+
+
+PATH_RE = re.compile(r"(?:^|[=:,@\s])(/[^\s:,=]*)")
+
+
+def check_local_refs(cmd, conf, allow):
+    local = conf["CLUSTER_NODE_LOCAL_PATHS"].split()
+    bad = []
+    for arg in cmd:
+        for m in PATH_RE.finditer(arg):
+            path = m.group(1)
+            if under(path, local) or path in local:
+                bad.append(path)
+        if re.search(r"\b(localhost|127\.0\.0\.1)\b", arg):
+            warn(f"argument {arg!r} mentions localhost; services on this host are not reachable "
+                 "as localhost from a compute node")
+    if bad and not allow:
+        die("arguments reference node-local paths that do not exist on the compute node: "
+            + ", ".join(sorted(set(bad)))
+            + ". Put inputs on shared storage (e.g. $CLUSTER_SESSION_DIR or /shared), "
+            "or pass --allow-local-paths if the path is created inside the job.")
+
+
+def export_list(args, conf):
+    names = [n for n in conf["CLUSTER_EXPORT_VARS"].split() if n in os.environ]
+    explicit = set()
+    for item in args.env:
+        name, sep, value = item.partition("=")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            die(f"--env {item!r}: invalid variable name")
+        if "," in value:
+            die(f"--env {item!r}: values containing ',' are not supported by Slurm --export; "
+                "export the variable in your shell and pass --env NAME")
+        if not sep and name not in os.environ:
+            die(f"--env {name}: variable is not set")
+        if SECRET_RE.search(name):
+            warn(f"exporting {name} into the job as you requested; it looks like a credential")
+        explicit.add(name)
+        names.append(item)
+    for v in THREAD_VARS:
+        if v not in explicit:
+            names.append(f"{v}={args.cpus}")
+    seen, out = set(), []
+    for n in names:
+        key = n.split("=", 1)[0]
+        if key not in seen:
+            seen.add(key)
+            out.append(n)
+    return ",".join(out)
+
+
+RESPONDING = {"idle", "mixed", "allocated", "completing", "planned", "reserved"}
+
+
+def check_partition(partition, nodelist):
+    """Refuse early (instead of pending forever) when no node can run jobs."""
+    if nodelist:
+        p = slurm(["sinfo", "-h", "-N", "-n", nodelist, "-o", "%N %T"], check=False)
+        if p.returncode != 0:
+            die(f"cannot check node(s) {nodelist}: {p.stderr.strip() or 'unknown node'}")
+        states = dict(line.split()[:2] for line in p.stdout.splitlines() if line.strip())
+        if not states:
+            die(f"unknown node(s) {nodelist} (see cluster-status)")
+        down = {n: s for n, s in states.items()
+                if s.rstrip("*~#!%$@^-") not in RESPONDING or s.endswith("*")}
+        if down:
+            die("requested node(s) not available: "
+                + ", ".join(f"{n} ({s})" for n, s in sorted(down.items())) + "; see cluster-status")
+        return
+    cmd = ["sinfo", "-h", "-o", "%P %T"]
+    if partition:
+        cmd[2:2] = ["-p", partition]
+    p = slurm(cmd, check=False)
+    if p.returncode != 0:
+        die(f"cannot reach the Slurm controller: {p.stderr.strip()}")
+    rows = [line.split() for line in p.stdout.splitlines() if line.strip()]
+    if not partition:
+        rows = [r for r in rows if r[0].endswith("*")]
+    if not rows:
+        die(f"partition '{partition or 'default'}' does not exist or has no nodes "
+            "(see cluster-status)")
+    states = [r[1] for r in rows]
+    if not any(s.rstrip("*~#!%$@^-") in RESPONDING and not s.endswith("*") for s in states):
+        die(f"no responding node in partition '{partition or 'default'}' "
+            f"(states: {', '.join(sorted(set(states)))}); see cluster-status")
+
+
+def common_slurm_opts(args, cmd, wd, conf):
+    name = args.job_name or re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(cmd[0]))[:40]
+    opts = ["--nodes=1", "--ntasks=1", f"--cpus-per-task={args.cpus}", f"--mem={args.mem}",
+            f"--time={args.time}", f"--job-name={name}", f"--chdir={wd}",
+            f"--export={export_list(args, conf)}"]
+    # The logical directory: on a desktop it is reached through the
+    # /home/<user> link, which `pwd` would otherwise show resolved.
+    if "," not in wd:
+        opts[-1] += f",PWD={wd}"
+    if args.partition:
+        opts.append(f"--partition={args.partition}")
+    if args.nodelist:
+        opts.append(f"--nodelist={args.nodelist}")
+    if args.exclude:
+        opts.append(f"--exclude={args.exclude}")
+    session = os.environ.get("CLUSTER_SESSION_DIR")
+    if session and re.fullmatch(r"[\w./-]+", session):
+        # Lets cluster-claude see that a job may still need the session directory.
+        opts.append(f"--comment=cluster-session={session}")
+    return opts
+
+
+def validate_request(opts):
+    """Ask slurmctld whether the request could ever run (sbatch --test-only).
+
+    srun reports a rejected allocation with exit code 1, which looks like the
+    command failing; checking first lets cluster-run exit 125 instead.
+    """
+    p = slurm(["sbatch", "--test-only"] + opts + ["--wrap", "true"], check=False)
+    if p.returncode != 0:
+        die(f"Slurm rejected the request: {p.stderr.strip() or p.stdout.strip()}")
+
+
+# -------------------------------------------------------------------- run
+
+def cmd_run(argv, conf):
+    p = argparse.ArgumentParser(
+        prog="cluster-run",
+        description="Run a command on a compute node and wait for it (srun). stdin/stdout/stderr "
+        "and the exit code are those of the remote command.",
+        epilog="example: cluster-run --cpus 4 --mem 8G -- pytest -x tests/")
+    add_resource_args(p, conf, conf["CLUSTER_RUN_DEFAULT_TIME"])
+    p.add_argument("--pty", action="store_true", help="allocate a terminal (interactive programs)")
+    p.add_argument("--isolated", action="store_true",
+                   help="do not forward this host's Unix sockets and localhost ports into the job")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="print 'cluster-run: job=<id> node=<host>' on stderr when the command starts")
+    args = p.parse_args(argv)
+    cmd = get_command(args, p)
+    check_resources(args)
+    wd = workdir(args, conf)
+    check_local_refs(cmd, conf, args.allow_local_paths)
+    srun = ["srun"] + common_slurm_opts(args, cmd, wd, conf)
+    if args.pty:
+        srun.append("--pty")
+    if args.verbose:
+        cmd = ["/bin/sh", "-c",
+               'printf "cluster-run: job=%s node=%s\\n" "$SLURM_JOB_ID" "$(hostname)" >&2; exec "$@"',
+               "cluster-run"] + cmd
+    full = srun + cmd
+    if args.dry_run:
+        print(shlex.join(full))
+        return 0
+    check_partition(args.partition, args.nodelist)
+    check_free_space([wd], conf)
+    validate_request(common_slurm_opts(args, cmd, wd, conf))
+    need("srun")
+    spec = None if args.isolated else forward_spec(conf)
+    if spec is None:
+        os.execvp("srun", full)
+    return run_forwarded(srun[1:], cmd, spec, args.verbose)
+
+
+# ------------------------------------------------------------------ forwarding
+#
+# cluster-run makes the submit host's local endpoints work inside the job, as
+# if the command ran here: every listening Unix socket you own appears at its
+# own path, and every TCP port you listen on locally answers on the job's
+# localhost (a private one: network namespace + pasta for outside traffic).
+# Ports the job opens on its localhost appear on this host's localhost. The
+# traffic travels over a second Slurm step of the same job (authenticated by
+# Slurm), multiplexed in frames; no SSH keys, nothing listens on the network.
+#
+#   this host                                 node (job)
+#   cluster-run ── srun (main step) ────────► cluster __node-exec SPEC -- cmd
+#        │                                      user+mount(+net) namespace:
+#        │                                      relay listeners, then cmd
+#        └─── srun --overlap (bridge step) ──► cluster __bridge-pipe CTL ─► relay
+
+FWD_HELLO, FWD_OPEN, FWD_DATA, FWD_EOF, FWD_CLOSE, FWD_LISTEN, FWD_UNLISTEN = range(7)
+FWD_HEADER = struct.Struct("!BII")
+SO_ACCEPTCON = 0x10000
+
+
+def _loopback_ok(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _proc_addr(hexaddr):
+    """Address of /proc/net/tcp{,6} ('0100007F', 32 hex digits for IPv6)."""
+    raw = bytes.fromhex(hexaddr)
+    if len(raw) == 4:
+        return str(ipaddress.IPv4Address(raw[::-1]))
+    words = [raw[i:i + 4][::-1] for i in range(0, 16, 4)]
+    return str(ipaddress.IPv6Address(b"".join(words)))
+
+
+def tcp_listeners(uid=None, root="/proc/net"):
+    """{port: connect address} of TCP sockets listening on a loopback or any address."""
+    out = {}
+    for name, v6 in (("tcp", False), ("tcp6", True)):
+        try:
+            with open(os.path.join(root, name)) as f:
+                lines = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) < 8 or f[3] != "0A":
+                continue
+            if uid is not None and f[7] != str(uid):
+                continue
+            addr, port = f[1].rsplit(":", 1)
+            try:
+                addr, port = _proc_addr(addr), int(port, 16)
+            except ValueError:
+                continue
+            if not _loopback_ok(addr):
+                continue
+            ip = ipaddress.ip_address(addr)
+            if isinstance(ip, ipaddress.IPv6Address) and not ip.ipv4_mapped:
+                connect = "::1"
+            else:
+                connect = "127.0.0.1"
+            out.setdefault(port, connect)
+    return out
+
+
+def unix_listeners(uid, root="/proc/net"):
+    """Paths of listening stream Unix sockets that exist and belong to uid."""
+    out = []
+    try:
+        with open(os.path.join(root, "unix")) as f:
+            lines = f.read().splitlines()[1:]
+    except OSError:
+        return out
+    for line in lines:
+        f = line.split(None, 7)
+        if len(f) < 8 or not f[7].startswith("/"):
+            continue
+        try:
+            if not int(f[3], 16) & SO_ACCEPTCON or int(f[4], 16) != 1:
+                continue
+        except ValueError:
+            continue
+        path = f[7]
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISSOCK(st.st_mode) and st.st_uid == uid and path not in out:
+            out.append(path)
+    return out
+
+
+class Mux:
+    """Channels over one byte stream. Each side opens channels (odd/even ids);
+    a channel is a local socket whose bytes go both ways, with half-close."""
+
+    def __init__(self, read, write, odd, opener, on_listen=None, token=""):
+        self.read, self.write, self.opener, self.on_listen = read, write, opener, on_listen
+        self.token = token
+        self.next_id = 1 if odd else 2
+        self.lock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.chans = {}        # id -> [socket, local_eof, remote_eof]
+        self.ready = threading.Event()
+        self.dead = threading.Event()
+
+    def send(self, kind, chan, payload=b""):
+        if isinstance(payload, (dict, list)):
+            payload = json.dumps(payload).encode()
+        with self.wlock:
+            self.write(FWD_HEADER.pack(kind, chan, len(payload)) + payload)
+
+    def _read_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.read(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        return buf
+
+    def run(self):
+        """Read frames until the stream ends. Blocks: call in a thread."""
+        try:
+            while True:
+                kind, chan, size = FWD_HEADER.unpack(self._read_exact(FWD_HEADER.size))
+                payload = self._read_exact(size) if size else b""
+                self._dispatch(kind, chan, payload)
+        except (EOFError, OSError, struct.error, ValueError):
+            pass
+        finally:
+            self.dead.set()
+            with self.lock:
+                chans, self.chans = self.chans, {}
+            for c in chans.values():
+                if c[0] is not None:
+                    _close(c[0])
+
+    def hello(self):
+        self.send(FWD_HELLO, 0, self.token.encode())
+
+    def _dispatch(self, kind, chan, payload):
+        if kind == FWD_HELLO:
+            if payload.decode(errors="replace") != self.token:
+                raise ValueError("bad token")
+            self.ready.set()
+            return
+        if not self.ready.is_set():
+            raise ValueError("no hello")
+        if kind == FWD_OPEN:
+            with self.lock:
+                self.chans[chan] = [None, False, False, []]   # connecting: data waits in the list
+            threading.Thread(target=self._connect, args=(chan, payload), daemon=True).start()
+        elif kind in (FWD_DATA, FWD_EOF):
+            with self.lock:
+                c = self.chans.get(chan)
+                if c and c[0] is None:
+                    c[3].append((kind, payload))
+                    return
+            if c:
+                self._deliver(chan, c, kind, payload)
+        elif kind == FWD_CLOSE:
+            self._drop(chan, notify=False)
+        elif kind in (FWD_LISTEN, FWD_UNLISTEN) and self.on_listen:
+            self.on_listen(kind == FWD_LISTEN, json.loads(payload))
+
+    def _connect(self, chan, payload):
+        sock = None
+        try:
+            sock = self.opener(json.loads(payload))
+        except (OSError, ValueError, KeyError, TypeError):
+            sock = None
+        with self.lock:
+            c = self.chans.get(chan)
+            if c is None or sock is None:
+                self.chans.pop(chan, None)
+            else:
+                c[0] = sock
+                pending, c[3] = c[3], []
+        if c is None or sock is None:
+            if sock is not None:
+                _close(sock)
+            else:
+                try:
+                    self.send(FWD_CLOSE, chan)
+                except OSError:
+                    pass
+            return
+        for kind, data in pending:
+            self._deliver(chan, c, kind, data)
+        threading.Thread(target=self._pump, args=(chan, sock), daemon=True).start()
+
+    def _deliver(self, chan, c, kind, payload):
+        if kind == FWD_DATA:
+            try:
+                c[0].sendall(payload)
+            except OSError:
+                self._drop(chan, notify=True)
+        else:
+            c[2] = True
+            try:
+                c[0].shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            self._maybe_done(chan)
+
+    def open(self, sock, target, wait=60):
+        """Carry a locally accepted connection to the other side's target."""
+        if not self.ready.wait(wait) or self.dead.is_set():
+            _close(sock)
+            return
+        with self.lock:
+            chan = self.next_id
+            self.next_id += 2
+        self._add(chan, sock, announce=target)
+
+    def _add(self, chan, sock, announce=None):
+        with self.lock:
+            self.chans[chan] = [sock, False, False, []]
+        if announce is not None:
+            try:
+                self.send(FWD_OPEN, chan, announce)
+            except OSError:
+                self._drop(chan, notify=False)
+                return
+        threading.Thread(target=self._pump, args=(chan, sock), daemon=True).start()
+
+    def _pump(self, chan, sock):
+        try:
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                self.send(FWD_DATA, chan, data)
+        except OSError:
+            self._drop(chan, notify=True)
+            return
+        c = self.chans.get(chan)
+        if c:
+            c[1] = True
+            try:
+                self.send(FWD_EOF, chan)
+            except OSError:
+                pass
+            self._maybe_done(chan)
+
+    def _maybe_done(self, chan):
+        c = self.chans.get(chan)
+        if c and c[1] and c[2]:
+            self._drop(chan, notify=False)
+
+    def _drop(self, chan, notify):
+        with self.lock:
+            c = self.chans.pop(chan, None)
+        if c:
+            if c[0] is not None:
+                _close(c[0])
+            if notify:
+                try:
+                    self.send(FWD_CLOSE, chan)
+                except OSError:
+                    pass
+
+
+def _close(sock):
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _accept_loop(listener, mux, target):
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+        threading.Thread(target=mux.open, args=(conn, target), daemon=True).start()
+
+
+def _tcp_connect(addr, port):
+    return socket.create_connection((addr, port), timeout=10)
+
+
+def _tcp_listen(addr, port):
+    fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if fam == socket.AF_INET6:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.bind((addr, port))
+    s.listen(64)
+    return s
+
+
+# ---- node side: namespaces and relay
+
+_libc = None
+
+
+def _mount(src, target, fstype, flags, data=None):
+    global _libc
+    import ctypes
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+    enc = lambda s: s.encode() if isinstance(s, str) else s  # noqa: E731
+    if _libc.mount(enc(src), enc(target), enc(fstype), ctypes.c_ulong(flags), enc(data)) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, f"mount {target}: {os.strerror(e)}")
+
+
+MS_BIND, MS_REC, MS_PRIVATE = 4096, 16384, 1 << 18
+
+
+def _write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def _loopback_up():
+    import fcntl
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifr = struct.pack("16sH22x", b"lo", 0)
+        flags = struct.unpack("16sH22x", fcntl.ioctl(s, 0x8913, ifr))[1]   # SIOCGIFFLAGS
+        fcntl.ioctl(s, 0x8914, struct.pack("16sH22x", b"lo", flags | 1))  # SIOCSIFFLAGS |= IFF_UP
+    finally:
+        s.close()
+
+
+def _local_socket_path(path, shared, mounted):
+    """Make room for a socket at path inside the job's mount namespace.
+
+    Returns (where to bind the relay socket, bind-mount target or None).
+    Paths on storage shared with the node already exist there: the relay
+    socket is bind-mounted over them. Under /tmp and /run/user/<uid> (node-
+    local, private to this job) it is created in place, on a fresh tmpfs."""
+    for root, mode in (("/tmp", 0o1777), ("/run/user", 0o755)):
+        if path.startswith(root + "/"):
+            if root not in mounted:
+                _mount("tmpfs", root, "tmpfs", 0, f"mode={mode:o}")
+                mounted.add(root)
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            return path, None
+    if not any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in shared):
+        raise OSError(f"{path}: neither on shared storage nor under /tmp or /run/user")
+    real = os.path.realpath(path)
+    if os.path.lexists(real):
+        return None, real
+    raise OSError(f"{path} does not exist on this node")
+
+
+def _proc_listen_ports():
+    return set(tcp_listeners(None))
+
+
+def node_exec(argv):
+    """cluster __node-exec SPEC -- command...: run command with forwarding."""
+    spec = json.loads(base64.urlsafe_b64decode(argv[0]))
+    cmd = argv[argv.index("--") + 1:]
+    uid, gid = os.getuid(), os.getgid()
+    use_net = bool(spec.get("net")) and shutil.which("pasta") is not None
+    c2p_r, c2p_w = os.pipe()
+    p2c_r, p2c_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(c2p_r)
+        os.close(p2c_w)
+        _node_child(spec, cmd, uid, gid, use_net, os.fdopen(c2p_w, "w", buffering=1), os.fdopen(p2c_r))
+        os._exit(125)
+    os.close(c2p_w)
+    os.close(p2c_r)
+    c2p, p2c = os.fdopen(c2p_r), os.fdopen(p2c_w, "w", buffering=1)
+    msg = c2p.readline().strip()
+    if msg == "unshared" and use_net:
+        r = subprocess.run(["pasta", "--config-net", "--quiet", "-t", "none", "-u", "none",
+                            "-T", "none", "-U", "none", "--no-map-gw",
+                            "--userns", f"/proc/{pid}/ns/user", "--netns", f"/proc/{pid}/ns/net"],
+                           capture_output=True, text=True)
+        p2c.write("ok\n" if r.returncode == 0 else f"fail pasta: {(r.stderr or r.stdout).strip()[:200]}\n")
+        msg = c2p.readline().strip()
+    elif msg == "unshared":
+        p2c.write("ok\n")
+        msg = c2p.readline().strip()
+    if msg != "running":
+        os.waitpid(pid, 0)
+        print(f"cluster-run: forwarding unavailable on {socket.gethostname()} "
+              f"({msg.removeprefix('failed ') or 'setup failed'}); running without it", file=sys.stderr)
+        os.execvp(cmd[0], cmd)
+    for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(s, signal.SIG_IGN)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2):
+        signal.signal(s, lambda n, _f: os.kill(pid, n))
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    return os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+
+
+def _node_child(spec, cmd, uid, gid, use_net, c2p, p2c):
+    def fail(why):
+        c2p.write(f"failed {why}\n")
+        os._exit(125)
+    try:
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS | (os.CLONE_NEWNET if use_net else 0))
+        _write("/proc/self/setgroups", "deny")
+        _write("/proc/self/uid_map", f"0 {uid} 1")
+        _write("/proc/self/gid_map", f"0 {gid} 1")
+    except OSError as e:
+        fail(f"namespaces: {e}")
+    c2p.write("unshared\n")
+    reply = p2c.readline().strip()
+    if reply != "ok":
+        fail(reply.removeprefix("fail ") or "network setup")
+    listeners, forwarded_ports = [], set()
+    try:
+        _mount(None, "/", None, MS_REC | MS_PRIVATE)
+        base = os.environ.get("TMPDIR") or "/tmp"
+        if not is_private_dir(base) or base.startswith("/tmp"):
+            fail(f"no private job directory ({base})")
+        bridge = os.path.join(base, f".cluster-bridge-{os.getpid()}")
+        os.mkdir(bridge, 0o700)
+        mounted, skipped = set(), []
+        # Shared storage mounted elsewhere on this node (the controller's /home at
+        # /fishnet/home) is put at its controller path for this job, so getcwd(),
+        # realpath() and every program see the same paths as on the controller.
+        for pair in load_conf()["CLUSTER_SHARED_MOUNTS"].split():
+            mnt, _, orig = pair.partition("=")
+            if mnt and orig and os.path.isdir(mnt) and os.path.isdir(orig):
+                try:
+                    _mount(mnt, orig, None, MS_BIND | MS_REC)
+                except OSError as e:
+                    skipped.append(f"{orig}: {e}")
+        for i, path in enumerate(spec.get("sockets", [])):
+            try:
+                where, target = _local_socket_path(path, spec.get("shared", []), mounted)
+                if target is not None:
+                    where = os.path.join(bridge, f"s{i}.sock")
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.bind(where)
+                s.listen(64)
+                if target is not None:
+                    _mount(where, target, None, MS_BIND)
+                listeners.append((s, {"k": "unix", "i": i}))
+            except OSError as e:
+                skipped.append(str(e))
+        if use_net:
+            _loopback_up()
+            for port in spec.get("ports", []):
+                for addr in ("127.0.0.1", "::1"):
+                    try:
+                        listeners.append((_tcp_listen(addr, port), {"k": "tcp", "p": port}))
+                        forwarded_ports.add(port)
+                    except OSError as e:
+                        if addr == "127.0.0.1":
+                            skipped.append(f"port {port}: {e.strerror}")
+        elif spec.get("ports"):
+            skipped.append("localhost ports: pasta is not installed on this node")
+        ctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ctl_path = os.path.join(bridge, "ctl.sock")
+        ctl.bind(ctl_path)
+        ctl.listen(1)
+        ready = spec["ready"]
+        _write(ready + ".tmp", json.dumps({"job": os.environ.get("SLURM_JOB_ID"), "ctl": ctl_path,
+                                           "skipped": skipped}))
+        os.replace(ready + ".tmp", ready)
+    except OSError as e:
+        fail(f"setup: {e}")
+    x = os.fork()
+    if x == 0:
+        try:
+            os.unshare(os.CLONE_NEWUSER)
+            _write("/proc/self/setgroups", "deny")
+            _write("/proc/self/uid_map", f"{uid} 0 1")
+            _write("/proc/self/gid_map", f"{gid} 0 1")
+        except OSError as e:
+            print(f"cluster-run: cannot switch back to your user id: {e}", file=sys.stderr)
+            os._exit(125)
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU,
+                  signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE):
+            signal.signal(s, signal.SIG_DFL)
+        try:   # re-enter the working directory through the paths mounted above
+            os.chdir(os.environ.get("PWD") or os.getcwd())
+        except OSError:
+            pass
+        try:
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            print(f"cluster-run: {cmd[0]}: {e.strerror}", file=sys.stderr)
+            os._exit(127 if isinstance(e, FileNotFoundError) else 126)
+    c2p.write("running\n")
+    for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(s, signal.SIG_IGN)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2):
+        signal.signal(s, lambda n, _f: os.kill(x, n))
+    threading.Thread(target=_node_relay, args=(spec, ctl, listeners, forwarded_ports, use_net),
+                     daemon=True).start()
+    while True:
+        try:
+            _, status = os.waitpid(x, 0)
+            break
+        except InterruptedError:
+            continue
+    try:
+        os.unlink(spec["ready"])
+    except OSError:
+        pass
+    os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
+
+
+def _node_relay(spec, ctl, listeners, forwarded_ports, use_net):
+    """Serve the bridge connection (one at a time) and the listeners."""
+    def opener(t):
+        if t.get("k") == "rtcp":
+            port = int(t["p"])
+            for addr in ("127.0.0.1", "::1"):
+                try:
+                    return _tcp_connect(addr, port)
+                except OSError:
+                    pass
+        return None
+    state = {"mux": None}
+    holder = threading.Event()
+
+    class Proxy:   # listeners keep one object; the bridge behind it can be replaced
+        def open(self, sock, target):
+            if not holder.wait(60):
+                _close(sock)
+                return
+            state["mux"].open(sock, target)
+    proxy = Proxy()
+    for s, target in listeners:
+        threading.Thread(target=_accept_loop, args=(s, proxy, target), daemon=True).start()
+    while True:
+        try:
+            conn, _ = ctl.accept()
+        except OSError:
+            return
+        mux = Mux(conn.recv, conn.sendall, odd=True, opener=opener, token=spec.get("token", ""))
+        state["mux"] = mux
+        try:
+            mux.hello()
+        except OSError:
+            continue
+        holder.set()
+        if use_net:
+            threading.Thread(target=_watch_job_ports, args=(mux, forwarded_ports), daemon=True).start()
+        mux.run()
+        holder.clear()
+
+
+def _watch_job_ports(mux, forwarded):
+    """Announce ports the job listens on (its localhost) so they appear on the submit host."""
+    announced = set()
+    while not mux.dead.is_set():
+        ports = _proc_listen_ports() - forwarded
+        try:
+            for p in sorted(ports - announced):
+                mux.send(FWD_LISTEN, 0, {"p": p})
+            for p in sorted(announced - ports):
+                mux.send(FWD_UNLISTEN, 0, {"p": p})
+        except OSError:
+            return
+        announced = ports
+        mux.dead.wait(2)
+
+
+def bridge_pipe(argv):
+    """cluster __bridge-pipe CTL: connect stdin/stdout to the relay's control socket."""
+    path = argv[0]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    deadline = time.time() + 30
+    while True:
+        try:
+            s.connect(path)
+            break
+        except OSError:
+            if time.time() > deadline:
+                return 1
+            time.sleep(0.2)
+
+    def up():
+        while True:
+            data = os.read(0, 65536)
+            if not data:
+                break
+            s.sendall(data)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    threading.Thread(target=up, daemon=True).start()
+    while True:
+        data = s.recv(65536)
+        if not data:
+            return 0
+        os.write(1, data)
+
+
+# ---- submit side
+
+def forward_spec(conf):
+    """What to forward from here, and where the node reports back (None: off)."""
+    if conf.get("CLUSTER_FORWARD", "1") in ("0", "no", "false", "off"):
+        return None
+    try:
+        root = safe_user_root(conf)
+    except SystemExit:
+        return None
+    token = base64.urlsafe_b64encode(os.urandom(12)).decode()
+    ports = tcp_listeners(os.getuid())
+    return {"sockets": unix_listeners(os.getuid()), "ports": sorted(ports), "net": True,
+            "shared": conf["CLUSTER_SHARED_PATHS"].split(),
+            "token": token, "ready": os.path.join(root, f".bridge-{token}.json"), "_addr": ports}
+
+
+class Bridge:
+    """Submit-side end: waits for the node, starts the bridge step, serves channels."""
+
+    def __init__(self, spec, verbose=False):
+        self.spec, self.verbose = spec, verbose
+        self.proc = None
+        self.mux = None
+        self.listeners = {}
+        self.stop = threading.Event()
+
+    def opener(self, t):
+        if t.get("k") == "unix":
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(self.spec["sockets"][int(t["i"])])
+            return s
+        if t.get("k") == "tcp":
+            port = int(t["p"])
+            return _tcp_connect(self.spec["_addr"].get(port, "127.0.0.1"), port)
+        return None
+
+    def on_listen(self, add, t):
+        port = int(t["p"])
+        if add and port not in self.listeners:
+            try:
+                s = _tcp_listen("127.0.0.1", port)
+            except OSError:
+                if self.verbose:
+                    warn(f"port {port} of the job is busy here; not forwarded")
+                return
+            self.listeners[port] = s
+            threading.Thread(target=_accept_loop, args=(s, self.mux, {"k": "rtcp", "p": port}),
+                             daemon=True).start()
+            if self.verbose:
+                warn(f"job port {port} -> localhost:{port}")
+        elif not add and port in self.listeners:
+            _close(self.listeners.pop(port))
+
+    def run(self, main):
+        """Thread body: until the main srun ends."""
+        ready = self.spec["ready"]
+        info = None
+        while main.poll() is None and not self.stop.is_set():
+            try:
+                with open(ready) as f:
+                    info = json.load(f)
+                break
+            except (OSError, ValueError):
+                self.stop.wait(0.2)
+        if not info or not info.get("job"):
+            return
+        if self.verbose:
+            for why in info.get("skipped", []):
+                warn(f"not forwarded: {why}")
+        self.proc = subprocess.Popen(
+            ["srun", f"--jobid={info['job']}", "--overlap", "--nodes=1", "--ntasks=1", "--cpus-per-task=1",
+             "--mem=0", "--unbuffered", "--quiet", "--job-name=cluster-bridge",
+             os.path.realpath(sys.argv[0]), "__bridge-pipe", info["ctl"]],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=None if self.verbose else subprocess.DEVNULL, start_new_session=True)
+        out, inp = self.proc.stdout, self.proc.stdin
+
+        def write(b):
+            inp.write(b)
+            inp.flush()
+        self.mux = Mux(out.read1, write, odd=False, opener=self.opener, on_listen=self.on_listen,
+                       token=self.spec["token"])
+        try:
+            self.mux.hello()
+        except OSError:
+            return
+        self.mux.run()
+
+    def close(self):
+        self.stop.set()
+        for s in self.listeners.values():
+            _close(s)
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        try:
+            os.unlink(self.spec["ready"])
+        except OSError:
+            pass
+
+
+def run_forwarded(srun_opts, cmd, spec, verbose):
+    """srun the command inside __node-exec, with a bridge; return its exit code."""
+    payload = {k: v for k, v in spec.items() if not k.startswith("_")}
+    node_cmd = [os.path.realpath(sys.argv[0]), "__node-exec",
+                base64.urlsafe_b64encode(json.dumps(payload).encode()).decode(), "--"] + cmd
+    main = subprocess.Popen(["srun"] + srun_opts + node_cmd)
+    bridge = Bridge(spec, verbose)
+    t = threading.Thread(target=bridge.run, args=(main,), daemon=True)
+    t.start()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)   # srun handles Ctrl-C itself
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, _f: main.send_signal(n))
+    while True:
+        try:
+            rc = main.wait()
+            break
+        except InterruptedError:
+            continue
+    bridge.close()
+    return rc if rc >= 0 else 128 - rc
+
+
+# ------------------------------------------------------------------ submit
+
+def log_dir(conf):
+    d = private_dir(os.path.join(conf["CLUSTER_LOG_DIR"], user()))
+    private_dir(os.path.join(d, "scripts"))
+    return d
+
+
+def write_batch_script(cmd, wd, logs):
+    exit_dir = shlex.quote(logs)
+    body = f"""#!/bin/bash
+# Generated by cluster-submit on {socket.gethostname()} at {time.strftime('%Y-%m-%d %H:%M:%S')}.
+# Command: {shlex.join(cmd).replace(chr(10), ' ')}
+cd -- {shlex.quote(wd)} || exit 125
+{shlex.join(cmd)}
+rc=$?
+if [ -n "${{SLURM_ARRAY_TASK_ID:-}}" ]; then id="${{SLURM_ARRAY_JOB_ID}}_${{SLURM_ARRAY_TASK_ID}}"; else id="$SLURM_JOB_ID"; fi
+printf '%s\\n' "$rc" > {exit_dir}/"$id".exit
+exit "$rc"
+"""
+    fd, path = tempfile.mkstemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix=".sh",
+                                dir=os.path.join(logs, "scripts"))
+    with os.fdopen(fd, "w") as f:
+        f.write(body)
+    os.chmod(path, 0o700)
+    return path
+
+
+def cmd_submit(argv, conf):
+    p = argparse.ArgumentParser(
+        prog="cluster-submit",
+        description="Submit a command as a background batch job (sbatch). Prints one JSON object "
+        "with the job id and log paths. Logs go to <log dir>/<user>/<jobid>.out/.err and the "
+        "exit code to <jobid>.exit.",
+        epilog="example: cluster-submit --cpus 8 --mem 16G --time 02:00:00 -- python experiment.py")
+    add_resource_args(p, conf, conf["CLUSTER_SUBMIT_DEFAULT_TIME"])
+    p.add_argument("-a", "--array", help="job array spec, e.g. 0-9 or 0-99%%10; the task index is $SLURM_ARRAY_TASK_ID")
+    p.add_argument("-d", "--dependency", help="Slurm dependency, e.g. afterok:1234")
+    p.add_argument("--parsable", action="store_true", help="print only the job id")
+    args = p.parse_args(argv)
+    cmd = get_command(args, p)
+    check_resources(args)
+    wd = workdir(args, conf)
+    check_local_refs(cmd, conf, args.allow_local_paths)
+    pattern = "%A_%a" if args.array else "%j"
+    if args.dry_run:
+        logs = os.path.join(conf["CLUSTER_LOG_DIR"], user())
+        script = "<generated script>"
+    else:
+        check_partition(args.partition, args.nodelist)
+        check_free_space([wd, conf["CLUSTER_LOG_DIR"]], conf)
+        logs = log_dir(conf)
+        script = write_batch_script(cmd, wd, logs)
+    sbatch = (["sbatch", "--parsable"] + common_slurm_opts(args, cmd, wd, conf)
+              + [f"--output={logs}/{pattern}.out", f"--error={logs}/{pattern}.err"])
+    if args.array:
+        sbatch.append(f"--array={args.array}")
+    if args.dependency:
+        sbatch.append(f"--dependency={args.dependency}")
+    sbatch.append(script)
+    if args.dry_run:
+        print(shlex.join(sbatch))
+        return 0
+    r = slurm(sbatch, check=False)
+    if r.returncode != 0:
+        os.unlink(script)
+        die(f"sbatch failed: {r.stderr.strip()}")
+    job_id = r.stdout.strip().split(";")[0]
+    if args.parsable:
+        print(job_id)
+        return 0
+    suffix = "_<task>" if args.array else ""
+    print(json.dumps({
+        "job_id": job_id,
+        "array": args.array,
+        "stdout": f"{logs}/{job_id}{suffix}.out",
+        "stderr": f"{logs}/{job_id}{suffix}.err",
+        "exit_file": f"{logs}/{job_id}{suffix}.exit",
+        "script": script,
+        "command": cmd,
+        "workdir": wd,
+    }))
+    return 0
+
+
+# --------------------------------------------------------------------- job
+
+def unreachable(p):
+    """True when a Slurm query failed for another reason than an unknown job id."""
+    return p.returncode != 0 and "invalid job id" not in (p.stderr + p.stdout).lower()
+
+
+def job_tasks(job_id, conf):
+    """Return ([{id, state, exit_code, node, reason}], reachable) for a job or array.
+
+    reachable is False when slurmctld could not be queried (e.g. while it
+    restarts); the task list is then incomplete and must not be taken as final.
+    """
+    if not re.fullmatch(r"\d+(_\d+)?", job_id):
+        die(f"invalid job id {job_id!r}")
+    tasks = {}
+    q = slurm(["squeue", "-h", "-r", "-j", job_id, "-o", "%i|%T|%N|%r|%u"], check=False)
+    if q.returncode == 0:
+        for line in q.stdout.splitlines():
+            i, st, node, reason, owner = (line.split("|") + [""] * 5)[:5]
+            tasks[i] = {"id": i, "state": st, "exit_code": None, "node": node or None,
+                        "reason": reason, "user": owner}
+    s = slurm(["scontrol", "-o", "show", "job", job_id], check=False)
+    if s.returncode == 0:
+        for line in s.stdout.splitlines():
+            kv = parse_kv_line(line)
+            if "JobId" not in kv:
+                continue
+            atid = kv.get("ArrayTaskId", "N/A")
+            i = kv["JobId"] if atid in ("", "N/A") else f"{kv['ArrayJobId']}_{atid}"
+            ec = kv.get("ExitCode", "")
+            code = int(ec.split(":")[0]) if re.fullmatch(r"\d+:\d+", ec) else None
+            t = tasks.setdefault(i, {"id": i, "node": kv.get("NodeList") or None,
+                                     "reason": kv.get("Reason"), "user": kv.get("UserId", "").split("(")[0]})
+            t["state"] = kv.get("JobState", t.get("state"))
+            if t["state"] not in ACTIVE_STATES:
+                t["exit_code"] = code
+            t["stdout"] = kv.get("StdOut")
+            t["stderr"] = kv.get("StdErr")
+    reachable = not (unreachable(q) or unreachable(s))
+    # Exit files written by cluster-submit outlive Slurm's memory of the job.
+    # Only trusted in a directory we own (see private_dir).
+    logs = os.path.join(conf["CLUSTER_LOG_DIR"], user())
+    base = job_id.split("_")[0]
+    exits = []
+    if is_private_dir(logs):
+        exits = glob.glob(os.path.join(logs, f"{job_id}.exit"))
+        if "_" not in job_id:
+            exits += glob.glob(os.path.join(logs, f"{base}_*.exit"))
+    for path in exits:
+        i = os.path.basename(path)[:-5]
+        try:
+            with open(path, encoding="utf-8") as f:
+                rc = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        t = tasks.setdefault(i, {"id": i, "node": None, "reason": None, "user": user()})
+        if t.get("state") in ACTIVE_STATES - {"COMPLETING"}:
+            continue
+        t["exit_code"] = rc
+        if t.get("state") in (None, "COMPLETING"):
+            t["state"] = "COMPLETED" if rc == 0 else "FAILED"
+    for i, t in tasks.items():
+        for ext in ("out", "err"):
+            key = "stdout" if ext == "out" else "stderr"
+            if not t.get(key):
+                cand = os.path.join(logs, f"{i}.{ext}")
+                t[key] = cand if is_private_dir(logs) and os.path.exists(cand) else None
+        t.setdefault("state", "UNKNOWN")
+    return sorted(tasks.values(), key=lambda t: t["id"]), reachable
+
+
+def summarize(tasks):
+    if not tasks:
+        return "UNKNOWN", None
+    states = {t["state"] for t in tasks}
+    if states & ACTIVE_STATES:
+        return ("RUNNING" if "RUNNING" in states else sorted(states & ACTIVE_STATES)[0]), None
+    codes = [t.get("exit_code") for t in tasks]
+    if all(c == 0 for c in codes) and states <= {"COMPLETED"}:
+        return "COMPLETED", 0
+    bad = [c for c in codes if c not in (0, None)]
+    return ("FAILED" if states <= {"COMPLETED", "FAILED"} else "/".join(sorted(states))), (bad[0] if bad else 1)
+
+
+def cmd_job(argv, conf):
+    p = argparse.ArgumentParser(
+        prog="cluster-job",
+        description="Inspect and control your jobs. Output of status/wait is JSON.")
+    sub = p.add_subparsers(dest="action", required=True)
+    s = sub.add_parser("status", help="state and exit code (JSON)")
+    s.add_argument("job_id")
+    w = sub.add_parser("wait", help="wait until the job ends; exit with its exit code")
+    w.add_argument("job_id")
+    w.add_argument("--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
+    w.add_argument("--interval", type=int, default=30, help="max seconds between checks (default 30)")
+    lg = sub.add_parser("logs", help="print the job's stdout (and stderr with --err)")
+    lg.add_argument("job_id")
+    lg.add_argument("--err", action="store_true", help="print stderr instead of stdout")
+    lg.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines")
+    c = sub.add_parser("cancel", help="cancel one of your jobs")
+    c.add_argument("job_id")
+    sub.add_parser("list", help="your queued and running jobs")
+    args = p.parse_args(argv)
+
+    if args.action == "list":
+        r = slurm(["squeue", "-u", user(), "-o", "%.12i %.9P %.20j %.10T %.10M %.10l %.6C %.8m %R"])
+        sys.stdout.write(r.stdout)
+        return 0
+
+    if args.action == "status":
+        tasks, reachable = job_tasks(args.job_id, conf)
+        state, code = summarize(tasks)
+        if not reachable:
+            print(json.dumps({"job_id": args.job_id, "state": "UNREACHABLE", "exit_code": None,
+                              "tasks": tasks}))
+            warn("cannot reach the Slurm controller; the job state is unknown, try again later")
+            return WRAPPER_ERROR
+        print(json.dumps({"job_id": args.job_id, "state": state, "exit_code": code, "tasks": tasks}))
+        return 0 if state != "UNKNOWN" else 1
+
+    if args.action == "wait":
+        start, delay, warned = time.time(), 5, False
+        while True:
+            tasks, reachable = job_tasks(args.job_id, conf)
+            state, code = summarize(tasks)
+            if not reachable:
+                # A controller restart must not look like the end of the job.
+                if not warned:
+                    warn("cannot reach the Slurm controller; still waiting")
+                    warned = True
+                state = "UNREACHABLE"
+            elif state == "UNKNOWN" or not ({t["state"] for t in tasks} & ACTIVE_STATES):
+                break
+            if args.timeout and time.time() - start > args.timeout:
+                print(json.dumps({"job_id": args.job_id, "state": state, "exit_code": None,
+                                  "timeout": True, "tasks": tasks}))
+                return 124
+            time.sleep(delay)
+            delay = min(delay * 2, max(args.interval, 5))
+        print(json.dumps({"job_id": args.job_id, "state": state, "exit_code": code, "tasks": tasks}))
+        return code if isinstance(code, int) else 1
+
+    if args.action == "logs":
+        tasks, _ = job_tasks(args.job_id, conf)
+        key = "stderr" if args.err else "stdout"
+        paths = sorted({t[key] for t in tasks if t.get(key)})
+        if not paths:
+            die(f"no {key} log found for job {args.job_id}")
+        for path in paths:
+            if len(paths) > 1:
+                print(f"==> {path} <==")
+            try:
+                # Streamed: logs can be far larger than the memory a session may use.
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    if args.tail:
+                        sys.stdout.writelines(deque(f, maxlen=args.tail))
+                    else:
+                        shutil.copyfileobj(f, sys.stdout)
+            except OSError as e:
+                die(f"cannot read {path}: {e}")
+        return 0
+
+    if args.action == "cancel":
+        tasks, reachable = job_tasks(args.job_id, conf)
+        if not reachable:
+            die("cannot reach the Slurm controller; try again later")
+        owners = {t.get("user") for t in tasks if t["state"] in ACTIVE_STATES}
+        if not owners:
+            die(f"job {args.job_id} is not queued or running")
+        if owners - {user()}:
+            die(f"job {args.job_id} belongs to {', '.join(sorted(o for o in owners if o))}; "
+                "refusing to cancel another user's job")
+        slurm(["scancel", args.job_id])
+        print(json.dumps({"job_id": args.job_id, "cancelled": True}))
+        return 0
+    return 0
+
+
+# ------------------------------------------------------------------ status
+
+def cmd_status(argv, conf):
+    p = argparse.ArgumentParser(prog="cluster-status",
+                                description="Show compute nodes, free resources and your jobs.")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    args = p.parse_args(argv)
+    r = slurm(["scontrol", "-o", "show", "node"], check=False)
+    if r.returncode != 0:
+        die(f"cannot reach the Slurm controller: {r.stderr.strip()}")
+    nodes = []
+    for line in r.stdout.splitlines():
+        kv = parse_kv_line(line)
+        if "NodeName" not in kv:
+            continue
+
+        def num(key):
+            try:
+                return int(kv.get(key, "0"))
+            except ValueError:
+                return 0
+        nodes.append({
+            "node": kv["NodeName"], "state": kv.get("State", "?"),
+            "partitions": kv.get("Partitions", "").split(",") if kv.get("Partitions") else [],
+            "cpus_total": num("CPUTot"), "cpus_alloc": num("CPUAlloc"),
+            "cpus_reserved": num("CoreSpecCount") * max(num("ThreadsPerCore"), 1),
+            "mem_total_mb": num("RealMemory"), "mem_alloc_mb": num("AllocMem"),
+            "mem_reserved_mb": num("MemSpecLimit"), "weight": num("Weight"),
+            "load": kv.get("CPULoad"), "reason": kv.get("Reason"),
+        })
+    for n in nodes:
+        n["cpus_free"] = max(n["cpus_total"] - n["cpus_reserved"] - n["cpus_alloc"], 0)
+        n["mem_free_mb"] = max(n["mem_total_mb"] - n["mem_reserved_mb"] - n["mem_alloc_mb"], 0)
+    parts = slurm(["sinfo", "-h", "-o", "%P|%a|%l|%D"], check=False).stdout.splitlines()
+    partitions = [dict(zip(("partition", "avail", "max_time", "nodes"), x.split("|"))) for x in parts]
+    q = slurm(["squeue", "-h", "-u", user(), "-o", "%i|%P|%j|%T|%M|%l|%C|%m|%R"], check=False)
+    jobs = [dict(zip(("job_id", "partition", "name", "state", "elapsed", "limit", "cpus", "mem", "where"),
+                     x.split("|"))) for x in q.stdout.splitlines()]
+    if args.json:
+        print(json.dumps({"partitions": partitions, "nodes": nodes, "my_jobs": jobs}))
+        return 0
+    print("PARTITION      AVAIL  MAXTIME       NODES")
+    for x in partitions:
+        print(f"{x['partition']:<14} {x['avail']:<6} {x['max_time']:<13} {x['nodes']}")
+    print("\nNODE           STATE            CPU free/total   MEM free/total (GiB)  LOAD   PARTITIONS")
+    for n in sorted(nodes, key=lambda n: (n["weight"], n["node"])):
+        print(f"{n['node']:<14} {n['state'][:16]:<16} {n['cpus_free']:>4}/{n['cpus_total']:<11} "
+              f"{n['mem_free_mb'] / 1024:>7.1f}/{n['mem_total_mb'] / 1024:<12.1f} {str(n['load']):<6} "
+              f"{','.join(n['partitions'])}" + (f"  ({n['reason']})" if n['reason'] else ""))
+    print(f"\nYOUR JOBS ({len(jobs)})")
+    for j in jobs:
+        print(f"  {j['job_id']:<10} {j['state']:<10} {j['partition']:<10} {j['cpus']:>3} cpu {j['mem']:>7} "
+              f"{j['elapsed']:>10}/{j['limit']:<10} {j['name']}  {j['where']}")
+    return 0
+
+
+# ------------------------------------------------------------------ claude
+
+def active_job_refs(path):
+    """Job ids of this user's active jobs that may use path.
+
+    Checks the working directory (%Z), the command (%o; for batch jobs only the
+    generated script) and the comment (%k), where cluster-run/cluster-submit
+    record the session directory they were started from.
+    """
+    q = subprocess.run(["squeue", "-h", "-u", user(), "-o", "%i|%Z|%o|%k"], capture_output=True, text=True) \
+        if shutil.which("squeue") else None
+    if q is None or q.returncode != 0:
+        return None  # unknown: be conservative
+    return [line.split("|")[0] for line in q.stdout.splitlines() if path in line]
+
+
+def safe_user_root(conf):
+    return private_dir(os.path.join(conf["CLUSTER_SESSION_ROOT"], user()))
+
+
+HEARTBEAT = 600  # seconds between touches of <session>/.owner
+
+
+def session_age(d):
+    """Seconds since the session was last known alive (dir or heartbeat mtime)."""
+    times = [os.path.getmtime(d)]
+    try:
+        times.append(os.path.getmtime(os.path.join(d, ".owner")))
+    except OSError:
+        pass
+    return time.time() - max(times)
+
+
+def heartbeat(path, stop):
+    while not stop.wait(HEARTBEAT):
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+
+
+def cleanup_session(session):
+    refs = active_job_refs(session)
+    if refs is None:
+        warn(f"cannot query Slurm; keeping {session}")
+        return
+    if refs:
+        warn(f"keeping {session}: still used by job(s) {', '.join(refs)}. "
+             "Remove it later with: cluster-claude --cleanup")
+        return
+    shutil.rmtree(session, ignore_errors=True)
+
+
+def cmd_claude(argv, conf):
+    if argv[:1] in (["-h"], ["--help"]) and "--" not in argv:
+        print(__doc__.split("\n")[0])
+        print("usage: cluster-claude [--keep] [--cleanup [DAYS]] [claude arguments...]\n\n"
+              "Starts Claude Code as you with a private session directory on shared storage\n"
+              "($CLUSTER_SESSION_DIR, also CLAUDE_CODE_TMPDIR and TMPDIR) so files written there\n"
+              "are visible to Slurm jobs on every node. The directory is removed on exit unless\n"
+              "a queued/running job still references it.\n"
+              "  --keep            do not remove the session directory on exit\n"
+              "  --cleanup [DAYS]  remove your session directories older than DAYS (default 7)\n"
+              "                    that no active job references, then exit\n"
+              "Other arguments are passed to `claude` unchanged.")
+        return 0
+    if os.getuid() == 0:
+        die("refusing to run Claude Code as root; run cluster-claude as your own user")
+    keep = False
+    if argv[:1] == ["--cleanup"]:
+        try:
+            days = float(argv[1]) if len(argv) > 1 else 7.0
+        except ValueError:
+            die(f"--cleanup: DAYS must be a number, not {argv[1]!r}")
+        root = safe_user_root(conf)
+        for d in sorted(glob.glob(os.path.join(root, "claude-*"))):
+            # Running sessions (on any node) refresh .owner every HEARTBEAT seconds.
+            if session_age(d) < max(days * 86400, 3 * HEARTBEAT):
+                continue
+            owner = os.path.join(d, ".owner")
+            if os.path.exists(owner):
+                with open(owner, encoding="utf-8") as f:
+                    host, _, pid = f.read().strip().partition(":")
+                if host == socket.gethostname() and pid.isdigit() and os.path.exists(f"/proc/{pid}"):
+                    continue
+            refs = active_job_refs(d)
+            if refs == []:
+                shutil.rmtree(d, ignore_errors=True)
+                print(f"removed {d}")
+            else:
+                print(f"kept {d} (jobs: {refs})")
+        return 0
+    if argv[:1] == ["--keep"]:
+        keep, argv = True, argv[1:]
+    claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    if not os.access(claude, os.X_OK):
+        die("Claude Code ('claude') is not installed for this user; see the README")
+    session = tempfile.mkdtemp(prefix="claude-", dir=safe_user_root(conf))  # mode 0700
+    owner = os.path.join(session, ".owner")
+    with open(owner, "w", encoding="utf-8") as f:
+        f.write(f"{socket.gethostname()}:{os.getpid()}\n")
+    stop = threading.Event()
+    threading.Thread(target=heartbeat, args=(owner, stop), daemon=True).start()
+    env = dict(os.environ)
+    # TMPDIR is left alone: local tools keep fast local temp space instead of
+    # sending all their temporary I/O over NFS. Job inputs go to
+    # $CLUSTER_SESSION_DIR explicitly (see the skill).
+    env.update(CLUSTER_SESSION_DIR=session, CLAUDE_CODE_TMPDIR=session)
+    bindir = os.path.dirname(os.path.realpath(sys.argv[0]))
+    if bindir not in env.get("PATH", "").split(":"):
+        env["PATH"] = env.get("PATH", "") + ":" + bindir
+    print(f"cluster-claude: session directory {session}", file=sys.stderr)
+    # Claude gets the terminal's signals directly; the launcher only waits.
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def ended(signum, _frame):  # terminal closed / killed: still clean up below
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, ended)
+    try:
+        rc = subprocess.call([claude] + argv, env=env)
+    finally:
+        stop.set()
+        signal.signal(signal.SIGINT, old)
+        if not keep:
+            cleanup_session(session)
+    return rc
+
+
+# -------------------------------------------------------------------- main
+
+COMMANDS = {"run": cmd_run, "submit": cmd_submit, "job": cmd_job, "status": cmd_status, "claude": cmd_claude}
+
+
+def main():
+    global PROG
+    name = os.path.basename(sys.argv[0])
+    argv = sys.argv[1:]
+    sub = name[len("cluster-"):] if name.startswith("cluster-") else None
+    if sub is None and argv[:1] == ["__node-exec"]:
+        return node_exec(argv[1:])
+    if sub is None and argv[:1] == ["__bridge-pipe"]:
+        return bridge_pipe(argv[1:])
+    if sub is None:
+        if not argv or argv[0] not in COMMANDS:
+            print(__doc__)
+            return 0 if argv[:1] in (["-h"], ["--help"]) else 2
+        sub, argv = argv[0], argv[1:]
+    if sub not in COMMANDS:
+        die(f"unknown command {name}")
+    PROG = f"cluster-{sub}"
+    return COMMANDS[sub](argv, load_conf()) or 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

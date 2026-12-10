@@ -1,0 +1,6 @@
+# GitHub Pages (Settings > Pages: branch main, folder /docs).
+# index.html is the landing page; the Markdown docs get this theme.
+title: fishnet
+description: A Slurm cluster made of desktops
+theme: jekyll-theme-midnight
+exclude: [site/build.py]

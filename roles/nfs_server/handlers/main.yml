@@ -1,0 +1,6 @@
+---
+# exportfs -ra re-reads all export files without restarting nfsd, so
+# existing mounts (including non-cluster exports) are not interrupted.
+- name: Re-export NFS shares
+  ansible.builtin.command: exportfs -ra
+  changed_when: true

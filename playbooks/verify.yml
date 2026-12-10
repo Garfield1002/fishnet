@@ -1,0 +1,107 @@
+---
+# Read-only infrastructure checks (acceptance tests 1-5). Job-level tests:
+# tests/acceptance.sh (run as an ordinary user, `make test`).
+- name: Verify cluster infrastructure
+  hosts: controller:compute
+  become: true
+  gather_facts: false
+  vars:
+    verify_user: "{{ cluster_identity_checks[0].name }}"
+  tasks:
+    - name: "0. A test user is configured"
+      ansible.builtin.assert:
+        that: cluster_identity_checks | length > 0
+        fail_msg: set cluster_identity_checks in inventory/group_vars/all/site.yml (the first user is the test user)
+        quiet: true
+      run_once: true
+
+    - name: "1. Ansible connectivity"
+      ansible.builtin.ping:
+
+    - name: "2. Identities resolve identically"
+      ansible.builtin.command: getent passwd {{ item.name }}
+      loop: "{{ cluster_identity_checks }}"
+      register: verify_ids
+      changed_when: false
+      failed_when: verify_ids.rc != 0 or (verify_ids.stdout.split(':')[2] | int) != item.uid
+
+    - name: "3a. Create a MUNGE credential on the controller"
+      ansible.builtin.command: munge -n
+      register: verify_cred
+      delegate_to: "{{ slurm_controller_host }}"
+      run_once: true
+      changed_when: false
+      no_log: true
+
+    - name: "3b. Decode it on every node"
+      ansible.builtin.command: unmunge
+      args:
+        stdin: "{{ verify_cred.stdout }}"
+      changed_when: false
+
+    - name: "4. Slurm node registration"
+      ansible.builtin.command: sinfo -h -N -n {{ inventory_hostname }} -o %T
+      register: verify_state
+      delegate_to: "{{ slurm_controller_host }}"
+      changed_when: false
+      failed_when: >-
+        verify_state.rc != 0 or verify_state.stdout == '' or
+        verify_state.stdout is search('down|drain|fail|unknown|\*')
+      when: inventory_hostname in groups['compute']
+
+    - name: "5a. Shared directories are mounted"
+      ansible.builtin.command: findmnt -n -o SOURCE {{ item.mount | default(item.path) }}
+      loop: "{{ cluster_nfs_exports }}"
+      register: verify_mnt
+      changed_when: false
+      failed_when: verify_mnt.stdout != slurm_controller_host ~ ':' ~ item.path
+      when: cluster_nfs_enabled and inventory_hostname in groups['compute']
+
+    - name: "5b. Write a marker file on the controller as the test user"
+      ansible.builtin.copy:
+        content: "verify {{ lookup('pipe', 'date +%s') }}\n"
+        dest: "/shared/tmp/.verify-{{ verify_user }}"
+        mode: "0640"
+      become: true
+      become_user: "{{ verify_user }}"
+      register: verify_marker
+      delegate_to: "{{ slurm_controller_host }}"
+      run_once: true
+
+    - name: "5c. Read it on every node as the test user (same path, owner, mode)"
+      ansible.builtin.stat:
+        path: "/shared/tmp/.verify-{{ verify_user }}"
+        checksum_algorithm: sha1   # same as the copy module reports
+      become: true
+      become_user: "{{ verify_user }}"
+      register: verify_seen
+      failed_when: >-
+        not verify_seen.stat.exists or verify_seen.stat.pw_name != verify_user or
+        verify_seen.stat.mode != '0640' or verify_seen.stat.checksum != verify_marker.checksum
+
+    - name: "5d. Shared storage has free space on the controller"
+      ansible.builtin.command: df --output=avail -BG {{ item.path }}
+      loop: "{{ cluster_nfs_exports }}"
+      register: verify_df
+      delegate_to: "{{ slurm_controller_host }}"
+      run_once: true
+      changed_when: false
+      failed_when: >-
+        verify_df.rc != 0 or
+        (verify_df.stdout_lines[-1] | regex_replace('[^0-9]', '') | int) < cluster_min_free_gb | int
+
+    - name: Time is synchronised
+      ansible.builtin.command: timedatectl show -p NTPSynchronized --value
+      register: verify_ntp
+      changed_when: false
+      failed_when: verify_ntp.stdout != 'yes'
+
+    - name: Admin web page answers and sees Slurm
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[slurm_controller_host]['cluster_ip'] }}:{{ cluster_admin_port | default(8090) }}/api/state"
+        return_content: true
+      register: verify_admin
+      delegate_to: "{{ slurm_controller_host }}"
+      run_once: true
+      failed_when: verify_admin.status != 200 or verify_admin.json.errors | length > 0
+      when: cluster_admin_ui | default(true) | bool

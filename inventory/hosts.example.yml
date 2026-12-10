@@ -1,0 +1,34 @@
+# Copy to inventory/hosts.yml (git-ignored) and adapt.
+#
+# Groups:
+#   controller : exactly one host. Runs slurmctld, the NFS server and is a
+#                submit host. It does NOT run jobs unless it is also listed
+#                in `compute`.
+#   compute    : hosts that run slurmd (desktops). Also submit hosts and NFS
+#                clients.
+#
+# The inventory name of every host MUST equal its short hostname
+# (`hostname -s`); Slurm identifies nodes by that name.
+# `cluster_ip` is the host's address on the cluster LAN; all cluster traffic
+# (Slurm, NFS) uses it.
+all:
+  children:
+    controller:
+      hosts:
+        reef:
+          ansible_host: 192.168.1.4
+          cluster_ip: 192.168.1.4
+          ansible_connection: local     # when running Ansible on reef itself
+    compute:
+      hosts:
+        desktop01:
+          ansible_host: 192.168.1.50
+          cluster_ip: 192.168.1.50
+          # Optional per-node overrides (defaults in group_vars/compute.yml):
+          # slurm_partitions_member: [desktops]
+          # slurm_weight: 10
+          # slurm_reserved_cores: 2
+          # slurm_reserved_memory_mb: 6144
+          # slurm_features: [avx2]
+  vars:
+    ansible_user: clusteradmin      # local admin account with sudo, home outside /home

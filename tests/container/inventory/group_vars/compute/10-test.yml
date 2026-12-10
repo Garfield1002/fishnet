@@ -1,0 +1,4 @@
+---
+slurm_reserved_cores: 1
+slurm_reserved_memory_mb: 1024
+compute_limit_user_slice: false

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Controller side of the one-command node setup (scripts/node-setup.sh).
+# Run by node-setup.sh over `ssh -t` as a cluster administrator; can also be
+# run by hand:
+#
+#   scripts/enroll-node <name|-> <cluster-ip> '<host key type> <host key>'
+#
+# Gives the node a unique fish name (`-`: the address's current name if it
+# was enrolled before, else a random free name from cluster_node_names or,
+# when that is empty, names/fish.txt),
+# records it in inventory/enrolled.yml (machine-managed, git-ignored;
+# hand-written hosts stay in inventory/hosts.yml), pins its SSH host key in
+# ~/.ssh/known_hosts, sets the node's hostname, then runs `make add-node`.
+set -euo pipefail
+
+usage() { echo "usage: $0 <name|-> <cluster-ip> '<host-key-type> <host-key>'" >&2; exit 2; }
+die() { echo "enroll-node: $*" >&2; exit 1; }
+[[ $# -eq 3 ]] || usage
+want=$1 ip=$2 hostkey=$3
+
+repo=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+cd "$repo"
+export PATH="$HOME/.local/bin:$PATH"   # pipx-installed Ansible, in a non-login ssh session
+export PYTHONWARNINGS="ignore:DSA is deprecated"   # see the Makefile
+command -v ansible-inventory >/dev/null || die "Ansible is not installed for $USER (see README, Prerequisites)."
+key=${DEPLOY_KEY:-$HOME/.ssh/cluster_deploy_ed25519}
+
+[[ $want == - || $want =~ ^[a-z][a-z0-9-]{0,62}$ ]] || die "invalid node name '$want'."
+[[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "invalid address '$ip'."
+[[ $hostkey =~ ^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa)\ [A-Za-z0-9+/=]+$ ]] || die "invalid host key."
+[[ -f inventory/hosts.yml ]] || die "inventory/hosts.yml is missing: create it from inventory/hosts.example.yml first."
+[[ -f $key ]] || die "deploy key $key is missing: run 'make deploy' (it creates the key)."
+
+# Hand-written inventory as Ansible sees it (with group_vars), for the checks
+# and the name list. Prints the chosen name and records the node.
+enrolled=inventory/enrolled.yml
+node=$(ansible-inventory -i inventory/hosts.yml --list 2>/dev/null |
+    python3 -c '
+import ipaddress, json, os, random, sys
+want, ip, path, names_file = sys.argv[1:]
+inv = json.load(sys.stdin)
+hostvars = inv.get("_meta", {}).get("hostvars", {})
+
+def fail(msg):
+    sys.exit(f"enroll-node: {msg}")
+
+any_vars = next(iter(hostvars.values()), {})
+cidr = any_vars.get("cluster_network_cidr")
+names = any_vars.get("cluster_node_names") or []
+if not names:
+    with open(names_file) as f:
+        names = [n.strip() for n in f if n.strip() and not n.startswith("#")]
+if cidr and ipaddress.ip_address(ip) not in ipaddress.ip_network(cidr):
+    fail(f"{ip} is outside the cluster LAN {cidr}.")
+for name, v in hostvars.items():
+    if ip in (v.get("cluster_ip"), v.get("ansible_host")):
+        fail(f"{ip} already belongs to {name} in inventory/hosts.yml.")
+
+try:
+    with open(path) as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {}
+hosts = data.setdefault("all", {}).setdefault("children", {}).setdefault("compute", {}).setdefault("hosts", {})
+previous = next((n for n, v in hosts.items() if ip in (v.get("cluster_ip"), v.get("ansible_host"))), None)
+taken = set(hostvars) | set(hosts)
+
+if want != "-":
+    node = want
+    if node in hostvars:
+        fail(f"{node} is already in inventory/hosts.yml.")
+    if node in hosts and node != previous:
+        other = hosts[node].get("cluster_ip")
+        fail(f"{node} is already the name of the enrolled node at {other}.")
+elif previous:
+    node = previous                       # same machine (or its replacement) again
+else:
+    free = [n for n in names if n not in taken]
+    if not free:
+        fail("no name left: set cluster_node_names in inventory/group_vars/all/site.yml.")
+    node = random.choice(free)
+
+if previous and previous != node:
+    del hosts[previous]                   # renamed on request
+entry = hosts.setdefault(node, {})        # keeps manual per-host settings on re-enrolment
+entry.update({"ansible_host": ip, "cluster_ip": ip, "ansible_user": "clusteradmin"})
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.replace(tmp, path)
+print(node)
+' "$want" "$ip" "$enrolled" names/fish.txt)
+echo "enroll-node: $ip is $node (recorded in $enrolled)"
+
+# Pin the host key received over the administrator's authenticated session.
+known=$HOME/.ssh/known_hosts
+touch "$known"
+ssh-keygen -R "$node" -f "$known" >/dev/null 2>&1 || true
+ssh-keygen -R "$ip" -f "$known" >/dev/null 2>&1 || true
+echo "$node,$ip $hostkey" >>"$known"
+
+# Inventory name and hostname must match (Slurm identifies nodes by name).
+echo "enroll-node: setting the hostname of $ip to $node"
+ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes "clusteradmin@$ip" sudo sh -s -- "$node" <<'EOF'
+set -eu
+hostnamectl set-hostname "$1" 2>/dev/null || { printf '%s\n' "$1" >/etc/hostname; hostname "$1"; }
+# Rewritten in place (not sed -i): /etc/hosts may be a bind mount.
+if ! grep -Eq "^127\.0\.1\.1[[:space:]]+$1\$" /etc/hosts; then
+    hosts=$(grep -v '^127\.0\.1\.1[[:space:]]' /etc/hosts)
+    printf '%s\n127.0.1.1\t%s\n' "$hosts" "$1" >/etc/hosts
+fi
+EOF
+
+# Ask for the sudo password with sudo's usual prompt (Ansible's own is
+# "BECOME password:"), check it, and hand it to Ansible in a private file.
+pwfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/enroll-become.XXXXXX")
+trap 'rm -f "$pwfile"' EXIT
+for try in 1 2 3; do
+    read -rsp "[sudo] password for $USER: " pw </dev/tty; echo
+    if printf '%s\n' "$pw" | sudo -S -k -p '' -v 2>/dev/null; then break; fi
+    echo "Sorry, try again."
+    [[ $try -lt 3 ]] || die "sudo: incorrect password."
+done
+printf '%s\n' "$pw" >"$pwfile"
+unset pw
+
+echo "enroll-node: deploying $node"
+make --no-print-directory add-node NODE="$node" ASK_BECOME="--become-password-file $pwfile"
+echo
+echo "enroll-node: done. Check with: cluster-status; cluster-run -w $node -- hostname"

@@ -1,0 +1,82 @@
+---
+# Admin web page, on the controller only. Runs as the `slurm` user (a Slurm
+# operator: drains nodes, cancels any job) and listens on the controller's
+# cluster address. No login: see docs/security.md.
+- name: Create /etc/cluster
+  ansible.builtin.file:
+    path: /etc/cluster
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the admin page server
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../scripts/cluster-admin"
+    dest: "{{ cluster_cli_prefix }}/sbin/cluster-admin"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart cluster-admin
+
+# Node names, addresses and the setup command: nothing secret.
+- name: Install the admin page configuration
+  ansible.builtin.template:
+    src: admin.json.j2
+    dest: /etc/cluster/admin.json
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart cluster-admin
+
+# The one-command desktop setup (scripts/node-setup.sh), served by the admin
+# page at /setup, with the settings it needs prepended.
+- name: Create the deploy key on the Ansible control machine
+  ansible.builtin.command: >-
+    ssh-keygen -q -t ed25519 -N '' -C cluster-deploy@{{ inventory_hostname }}
+    -f {{ cluster_deploy_key }}
+  args:
+    creates: "{{ cluster_deploy_key }}"
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: Read the controller's SSH host key
+  ansible.builtin.slurp:
+    src: /etc/ssh/ssh_host_ed25519_key.pub
+  register: admin_ui_hostkey_file
+
+- name: Install the desktop setup script
+  ansible.builtin.template:
+    src: setup.sh.j2
+    dest: /etc/cluster/setup.sh
+    owner: root
+    group: root
+    mode: "0644"
+    validate: sh -n %s
+  vars:
+    admin_ui_hostkey: "{{ (admin_ui_hostkey_file.content | b64decode).split()[:2] | join(' ') }}"
+    # Empty in --check before the key exists.
+    admin_ui_deploy_pubkey: >-
+      {{ (lookup('file', cluster_deploy_key ~ '.pub', errors='ignore') or '').split()[:2] | join(' ') }}
+    # enroll-node runs over ssh from the administrator's home: a repository
+    # inside it is given relative to it, so no login name is published.
+    admin_ui_repo: "{{ (playbook_dir ~ '/..') | realpath }}"
+    admin_ui_home: "{{ lookup('env', 'HOME') }}/"
+    admin_ui_repo_dir: "{{ admin_ui_repo | regex_replace('^' ~ (admin_ui_home | regex_escape), '') }}"
+
+- name: Install the admin page service
+  ansible.builtin.template:
+    src: cluster-admin.service.j2
+    dest: /etc/systemd/system/cluster-admin.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart cluster-admin
+
+- name: Enable and start the admin page
+  ansible.builtin.systemd_service:
+    name: cluster-admin.service
+    enabled: true
+    state: started
+    daemon_reload: true

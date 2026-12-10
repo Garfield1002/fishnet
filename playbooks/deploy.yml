@@ -1,0 +1,68 @@
+---
+# Full, idempotent deployment. Safe to re-run; supports --check --diff
+# (see docs/architecture.md "Check mode" for what cannot be simulated).
+- name: Base configuration
+  hosts: controller:compute
+  become: true
+  roles:
+    - common
+    - role: firewall
+      when: cluster_firewall_enabled | bool
+
+# Separate play so the role's run_once reads (delegated to the controller)
+# run on a compute host, where the role applies.
+- name: Site directory (SSSD) on compute nodes
+  hosts: compute
+  become: true
+  roles:
+    - role: sssd
+      when: cluster_sssd_copy | bool
+
+- name: Identities
+  hosts: controller:compute
+  become: true
+  roles:
+    - users
+
+- name: Shared storage (server)
+  hosts: controller
+  become: true
+  roles:
+    - nfs_server
+
+- name: Shared storage (clients)
+  hosts: compute
+  become: true
+  roles:
+    - role: nfs_client
+      when: cluster_nfs_enabled | bool
+
+- name: Authentication, Slurm and Claude Code integration
+  hosts: controller:compute
+  become: true
+  roles:
+    - munge
+    - slurm
+    - role: claude_integration
+      when: cluster_claude_integration | bool
+
+- name: Admin web page (controller)
+  hosts: controller
+  become: true
+  roles:
+    - role: admin_ui
+      when: cluster_admin_ui | bool
+
+# Files written after the last package installation (slurm.conf, cluster.conf,
+# services, ...) would stay uncommitted, and the next run refuses to start on
+# an unclean /etc: record them now.
+- name: Record this deployment's /etc changes (etckeeper)
+  hosts: controller:compute
+  become: true
+  tasks:
+    - name: Commit /etc
+      ansible.builtin.include_role:
+        name: common
+        tasks_from: etckeeper_commit
+      vars:
+        etckeeper_message: "compute-cluster deployment"

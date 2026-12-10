@@ -1,0 +1,29 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Runs as root on each node before a job starts there. Shared directories
+# mounted elsewhere on the node (the controller's /home is at /fishnet/home,
+# so a desktop keeps its own /home) appear at their controller path for the
+# job's user only: /home/<user> -> /fishnet/home/<user>. Jobs then see the
+# same paths (working directory, $HOME, virtualenvs) as on the controller.
+# epilog.sh removes the link when the user's last job on the node ends.
+# Never fails: a failing prolog would drain the node.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${SLURM_JOB_ID:-}" in ''|*[!0-9]*) exit 0 ;; esac
+u=${SLURM_JOB_USER:-}
+case "$u" in ''|.*|*/*) exit 0 ;; esac
+refs=/run/cluster-links
+mkdir -p -m 0700 "$refs" "$refs/$u" || exit 0
+exec 9>"$refs/.lock"
+flock 9
+: >"$refs/$u/$SLURM_JOB_ID"
+{% for e in cluster_nfs_exports if e.mount is defined and e.mount != e.path %}
+link={{ e.path }}/$u target={{ e.mount }}/$u
+if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+    :
+elif [ -e "$link" ] || [ -L "$link" ]; then
+    logger -t cluster-prolog "$link is a local directory, not $target: job $SLURM_JOB_ID uses the local one"
+else
+    ln -s "$target" "$link" || logger -t cluster-prolog "cannot create $link -> $target for job $SLURM_JOB_ID"
+fi
+{% endfor %}
+exit 0

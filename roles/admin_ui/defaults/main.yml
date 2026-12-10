@@ -1,0 +1,19 @@
+---
+# Admin web page on the controller (scripts/cluster-admin), which also serves
+# the one-command desktop setup at /setup. Overridable in
+# inventory/group_vars/all/site.yml.
+cluster_admin_ui: true
+cluster_admin_port: 8090
+# Clients allowed besides the cluster LAN (cluster_network_cidr) and loopback.
+cluster_admin_extra_networks: []
+# Extra host names the page may be opened under (besides the controller's
+# short name, FQDN and cluster address).
+cluster_admin_host_names: []
+cluster_admin_url: "http://{{ cluster_ip }}:{{ cluster_admin_port }}/"
+# Shown on the page under "Add a desktop".
+cluster_admin_setup_command: "wget -qO- {{ cluster_admin_url }}setup | sh"
+# Key the controller uses to reach `clusteradmin` on enrolled desktops. It
+# lives on the Ansible control machine (the controller, where enroll-node
+# runs; the Makefile's DEPLOY_KEY) and is created there if missing. Its
+# public half goes into the setup script.
+cluster_deploy_key: "{{ lookup('env', 'HOME') }}/.ssh/cluster_deploy_ed25519"

@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+# Cluster exports. Access is limited to the listed cluster hosts; root is
+# squashed. Other export files in this directory are not managed here.
+{% set clients = groups['compute'] | default([]) | reject('equalto', inventory_hostname) | list %}
+{% for e in cluster_nfs_exports %}
+{% if clients %}
+{{ e.path }}	{% for h in clients %}{{ hostvars[h]['cluster_ip'] }}({{ cluster_nfs_export_options }}){{ ' ' if not loop.last else '' }}{% endfor %}
+
+{% endif %}
+{% endfor %}

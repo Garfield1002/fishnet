@@ -1,0 +1,17 @@
+# Real inventory contains addresses; keep only the example in Git.
+inventory/hosts.yml
+inventory/group_vars/all/site.yml
+inventory/enrolled.yml*
+inventory/host_vars/*
+!inventory/host_vars/.gitkeep
+.facts_cache/
+collections/
+*.retry
+# Secrets must never be committed.
+munge.key
+*.key
+vault-password*
+.vault_pass*
+__pycache__/
+tests/container/.state/
+discovery/

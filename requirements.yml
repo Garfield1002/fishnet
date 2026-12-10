@@ -1,0 +1,6 @@
+---
+collections:
+  - name: ansible.posix          # mount module
+    version: ">=1.5.0"
+  - name: containers.podman      # only used by tests/container (local test cluster)
+    version: ">=1.10.0"

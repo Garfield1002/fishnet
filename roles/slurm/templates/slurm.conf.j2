@@ -1,0 +1,67 @@
+# {{ ansible_managed }}
+# Identical on every node. Slurm {{ '24.11' }} (Debian 13). See slurm.conf(5).
+ClusterName={{ cluster_name }}
+SlurmctldHost={{ slurm_controller_host }}({{ hostvars[slurm_controller_host]['cluster_ip'] }})
+SlurmctldPort={{ slurm_slurmctld_port }}
+SlurmdPort={{ slurm_slurmd_port }}
+SrunPortRange={{ slurm_srun_port_range }}
+
+SlurmUser=slurm
+SlurmdUser=root
+AuthType=auth/munge
+CredType=cred/munge
+StateSaveLocation=/var/lib/slurm/slurmctld
+SlurmdSpoolDir=/var/lib/slurm/slurmd
+SlurmctldPidFile=/run/slurmctld.pid
+SlurmdPidFile=/run/slurmd.pid
+SlurmctldLogFile=/var/log/slurm/slurmctld.log
+SlurmdLogFile=/var/log/slurm/slurmd.log
+SlurmctldDebug=info
+SlurmdDebug=info
+
+# Scheduling: consumable cores and memory, enforced with cgroup v2.
+SchedulerType=sched/backfill
+SelectType=select/cons_tres
+SelectTypeParameters=CR_Core_Memory
+ProctrackType=proctrack/cgroup
+TaskPlugin=task/cgroup,task/affinity
+JobAcctGatherType=jobacct_gather/cgroup
+DefMemPerCPU={{ slurm_default_mem_per_cpu_mb }}
+EnforcePartLimits=ALL
+# Do not copy the submit host's ulimits into jobs.
+PropagateResourceLimits=NONE
+ReturnToService=2
+SlurmdTimeout=300
+MinJobAge={{ slurm_min_job_age }}
+KillOnBadExit=1
+MpiDefault=none
+LaunchParameters=use_interactive_step
+
+# Per-job TMPDIR on node-local scratch, removed at job end; links from
+# /home/<user> to the shared /fishnet/home while the user has a job on the node.
+Prolog=/etc/slurm/prolog.sh
+TaskProlog=/etc/slurm/task-prolog.sh
+Epilog=/etc/slurm/epilog.sh
+
+# No accounting database yet (Phase 2: slurmdbd -> AccountingStorageType=accounting_storage/slurmdbd).
+AccountingStorageType=accounting_storage/none
+JobCompType=jobcomp/none
+
+# ---------------------------------------------------------------- nodes
+{% for n in groups['compute'] | default([]) | sort %}
+{% set hv = hostvars[n] %}
+{% set hw = hv['slurm_hw'] %}
+NodeName={{ n }} NodeAddr={{ hv['cluster_ip'] }} CPUs={{ hw.cpus }} Sockets={{ hw.sockets }} CoresPerSocket={{ hw.cores_per_socket }} ThreadsPerCore={{ hw.threads_per_core }} RealMemory={{ hw.real_memory_mb }} CoreSpecCount={{ hv['slurm_reserved_cores'] }} MemSpecLimit={{ hv['slurm_reserved_memory_mb'] }} Weight={{ hv['slurm_weight'] }}{% if hv['slurm_features'] %} Features={{ hv['slurm_features'] | join(',') }}{% endif %} State=UNKNOWN
+{% endfor %}
+
+# ---------------------------------------------------------------- partitions
+{% for p in slurm_partitions %}
+{% if p.nodes | default('') == 'all' %}
+{% set members = groups['compute'] | default([]) | sort %}
+{% else %}
+{% set members = groups['compute'] | default([]) | sort | map('extract', hostvars) | selectattr('slurm_partitions_member', 'contains', p.name) | map(attribute='inventory_hostname') | list %}
+{% endif %}
+{% if members %}
+PartitionName={{ p.name }} Nodes={{ members | join(',') }} Default={{ 'YES' if p.default | default(false) else 'NO' }} DefaultTime={{ p.default_time | default(slurm_default_time) }} MaxTime={{ p.max_time | default(slurm_max_time) }} State=UP
+{% endif %}
+{% endfor %}

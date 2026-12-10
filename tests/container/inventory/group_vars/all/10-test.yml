@@ -1,0 +1,25 @@
+---
+ansible_connection: containers.podman.podman
+ansible_python_interpreter: /usr/bin/python3
+cluster_network_cidr: 10.89.77.0/24
+cluster_identity_checks:
+  - {name: alice, uid: 5001}
+  - {name: bob, uid: 5002}
+cluster_group_checks:
+  - {name: researchers, gid: 5000}
+cluster_shared_group: researchers
+# Shared storage is a Podman volume mounted on every container
+# (the kernel NFS server cannot run in rootless containers).
+cluster_nfs_enabled: false
+# Rootless Podman delegates cpu/memory/pids but not cpuset.
+slurm_cgroup_constrain_cores: false
+slurm_real_memory_mb: 8192
+# Containers cannot set the clock (host keeps time).
+cluster_manage_timesync: false
+# No directory server in the test cluster (accounts are baked into the image).
+cluster_sssd_copy: false
+# Exercises the overlapping subnet + host addresses in the nftables set.
+cluster_firewall_allow_subnet: true
+cluster_min_free_gb: 1
+# Keep the test cluster's deploy key out of ~/.ssh.
+cluster_deploy_key: "{{ playbook_dir }}/../.facts_cache/test-deploy_ed25519"

@@ -1,0 +1,18 @@
+---
+# Order matters: the controller restarts before the compute daemons.
+# Restarting slurmctld/slurmd does not kill running jobs.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart slurmctld
+  ansible.builtin.service:
+    name: slurmctld
+    state: restarted
+  when: inventory_hostname in groups['controller']
+
+- name: Restart slurmd
+  ansible.builtin.service:
+    name: slurmd
+    state: restarted
+  when: inventory_hostname in groups['compute']

@@ -1,0 +1,205 @@
+---
+# Joins a compute node to the site directory by copying the controller's
+# SSSD configuration (sssd.conf, conf.d/*.conf and the TLS files they
+# reference). Contents never reach the control machine's disk or the logs
+# (no_log). Only works for plain LDAP setups: AD / IPA / Kerberos-keytab
+# configurations need a per-host join (realm join / ipa-client-install) and
+# make this role stop with instructions instead.
+# sssd.conf is optional: a configuration can live entirely in conf.d/*.conf
+# (as on reef).
+- name: Check for the controller's sssd.conf
+  ansible.builtin.stat:
+    path: /etc/sssd/sssd.conf
+  register: sssd_main_stat
+  delegate_to: "{{ slurm_controller_host }}"
+  run_once: true
+
+- name: Read the controller's sssd.conf
+  ansible.builtin.slurp:
+    src: /etc/sssd/sssd.conf
+  register: sssd_main
+  delegate_to: "{{ slurm_controller_host }}"
+  run_once: true
+  no_log: true
+  when: sssd_main_stat.stat.exists
+
+- name: List the controller's SSSD drop-in files
+  ansible.builtin.find:
+    paths: /etc/sssd/conf.d
+    patterns: "*.conf"
+  register: sssd_dropins_found
+  delegate_to: "{{ slurm_controller_host }}"
+  run_once: true
+
+- name: Read the controller's SSSD drop-in files
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ sssd_dropins_found.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: sssd_dropins
+  delegate_to: "{{ slurm_controller_host }}"
+  run_once: true
+  no_log: true
+
+- name: Refuse a controller without SSSD configuration
+  ansible.builtin.assert:
+    that: sssd_main_stat.stat.exists or sssd_dropins_found.files | length > 0
+    fail_msg: >-
+      The controller has neither /etc/sssd/sssd.conf nor /etc/sssd/conf.d/*.conf.
+      Join {{ inventory_hostname }} to the directory by hand (docs/adding-nodes.md)
+      and set cluster_sssd_copy: false.
+    quiet: true
+  run_once: true
+
+- name: Analyse the configuration
+  vars:
+    all_text: >-
+      {{ ([sssd_main.content | b64decode if sssd_main_stat.stat.exists else '']
+          + (sssd_dropins.results | map(attribute='content') | map('b64decode') | list)) | join('\n') }}
+  ansible.builtin.set_fact:
+    sssd_providers: "{{ all_text | regex_findall('(?m)^\\s*\\w+_provider\\s*=\\s*(\\S+)') | unique }}"
+    sssd_keytab: "{{ all_text is search('(?m)^\\s*\\w*keytab\\s*=') }}"
+    sssd_files: "{{ all_text | regex_findall('(?m)^\\s*ldap_tls_(?:cacert|cert|key)\\s*=\\s*(\\S+)') | unique }}"
+    sssd_cacertdirs: "{{ all_text | regex_findall('(?m)^\\s*ldap_tls_cacertdir\\s*=\\s*(\\S+)') | unique }}"
+  run_once: true
+  no_log: true
+
+- name: Refuse configurations that need a per-host join
+  ansible.builtin.assert:
+    that:
+      - sssd_providers | intersect(['ad', 'ipa', 'krb5']) | length == 0
+      - not sssd_keytab
+    fail_msg: >-
+      The controller's SSSD uses {{ sssd_providers | join(', ') }}{{ ' with a keytab' if sssd_keytab else '' }}.
+      That needs a per-host join (realm join / ipa-client-install), which cannot
+      be copied. Join {{ inventory_hostname }} manually (docs/adding-nodes.md) and
+      set cluster_sssd_copy: false.
+    quiet: true
+
+# A CA *directory* is not copied (on Debian it is usually /etc/ssl/certs,
+# managed by ca-certificates). It must exist on the node with the same CAs.
+- name: Check CA directories referenced by ldap_tls_cacertdir
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ sssd_cacertdirs }}"
+  register: sssd_cacertdir_stat
+
+- name: Refuse missing CA directories
+  ansible.builtin.assert:
+    that: item.stat.exists and item.stat.isdir
+    fail_msg: >-
+      The controller's SSSD uses ldap_tls_cacertdir = {{ item.item }}, which does
+      not exist on {{ inventory_hostname }}. Install the site CA there first (for
+      /etc/ssl/certs: copy it to /usr/local/share/ca-certificates/ and run
+      update-ca-certificates), then re-run.
+    quiet: true
+  loop: "{{ sssd_cacertdir_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Commit /etc before installing sssd, sssd-ldap, sssd-tools, libnss-sss, libpam-sss
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "sssd, sssd-ldap, sssd-tools, libnss-sss, libpam-sss"
+
+- name: Install SSSD
+  ansible.builtin.apt:
+    name: [sssd, sssd-ldap, sssd-tools, libnss-sss, libpam-sss]
+    state: present
+
+- name: Read referenced TLS files on the controller
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop: "{{ sssd_files }}"
+  register: sssd_tls
+  delegate_to: "{{ slurm_controller_host }}"
+  run_once: true
+  no_log: true
+
+# Only created when missing on the node; existing directories (e.g.
+# /etc/ssl/private, root:ssl-cert 0710) keep their owner and mode.
+- name: Check directories of referenced TLS files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ sssd_files | map('dirname') | unique | list }}"
+  register: sssd_tls_dirs
+
+- name: Create missing directories of referenced TLS files
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ sssd_tls_dirs.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+- name: Install referenced TLS files
+  ansible.builtin.copy:
+    content: "{{ item.content | b64decode }}"
+    dest: "{{ item.item }}"
+    owner: root
+    group: root
+    # sssd.service runs `chmod -R g+r /etc/sssd` (root:root) at every start:
+    # files there are kept at 0640 so a second run reports no change.
+    mode: "{{ ('0640' if item.item is match('/etc/sssd/') else '0600') if item.item is search('key') else '0644' }}"
+  loop: "{{ sssd_tls.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  no_log: true
+  notify: Restart sssd
+
+- name: Install sssd.conf
+  ansible.builtin.copy:
+    content: "{{ sssd_main.content | b64decode }}"
+    dest: /etc/sssd/sssd.conf
+    owner: root
+    group: root
+    mode: "0640"   # root:root; see the TLS task above
+    backup: true
+  no_log: true
+  notify: Restart sssd
+  when: sssd_main_stat.stat.exists
+
+- name: Create the SSSD drop-in directory
+  ansible.builtin.file:
+    path: /etc/sssd/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install SSSD drop-in files
+  ansible.builtin.copy:
+    content: "{{ item.content | b64decode }}"
+    dest: "{{ item.item.path }}"
+    owner: root
+    group: root
+    mode: "0640"   # root:root; see the TLS task above
+  loop: "{{ sssd_dropins.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  no_log: true
+  notify: Restart sssd
+
+- name: Check passwd and group use SSSD
+  ansible.builtin.command: grep -E '^(passwd|group):.*\bsss\b' /etc/nsswitch.conf
+  register: sssd_nss
+  changed_when: false
+  failed_when: sssd_nss.stdout_lines | length != 2
+  check_mode: false
+
+- name: Ensure SSSD is running
+  ansible.builtin.service:
+    name: sssd
+    state: started
+    enabled: true
+
+# The users role (next) must see directory accounts.
+- name: Apply SSSD changes now
+  ansible.builtin.meta: flush_handlers

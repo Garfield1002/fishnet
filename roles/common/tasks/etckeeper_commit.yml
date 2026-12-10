@@ -1,0 +1,14 @@
+---
+# etckeeper with AVOID_COMMIT_BEFORE_INSTALL=1 (as on reef) refuses to
+# install packages while /etc has uncommitted changes. Included before every
+# package installation: records this deployment's /etc changes in
+# etckeeper's history under a clear message. Pending changes made by hand
+# are refused earlier (main.yml), so they are never swept in here.
+- name: Commit this deployment's /etc changes (etckeeper)
+  ansible.builtin.shell: |
+    command -v etckeeper >/dev/null || exit 0
+    etckeeper unclean || exit 0
+    etckeeper commit "{{ etckeeper_message | default('compute-cluster deployment: before installing ' ~ (etckeeper_for | default('packages'))) }}" >/dev/null
+    echo committed
+  register: etckeeper_commit
+  changed_when: "'committed' in etckeeper_commit.stdout"

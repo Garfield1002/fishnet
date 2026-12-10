@@ -1,0 +1,24 @@
+---
+# Copy to inventory/group_vars/all/site.yml (git-ignored) and adapt: your
+# site's values override group_vars/all/defaults.yml.
+#
+#   cp inventory/site.example.yml inventory/group_vars/all/site.yml
+
+# Slurm's ClusterName. Choose it once: slurmctld stores it in its state.
+cluster_name: fishnet
+
+# The LAN all nodes share.
+cluster_network_cidr: 192.168.1.0/24
+
+# Directory accounts that must resolve to the same IDs on every node
+# (`make verify` also uses the first one as its test user).
+cluster_identity_checks:
+  - {name: alice, uid: 10001}
+cluster_group_checks:
+  - {name: researchers, gid: 10000}
+
+# Members may create directories in /projects and /shared.
+cluster_shared_group: researchers
+
+# Also allow the admin page from these networks (e.g. a VPN).
+# cluster_admin_extra_networks: [100.64.0.0/10]

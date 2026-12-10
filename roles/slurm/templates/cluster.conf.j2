@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+# Configuration for the cluster-* commands (KEY=VALUE, shell-like quoting).
+CLUSTER_SHARED_PATHS="{{ cluster_nfs_exports | map(attribute='path') | join(' ') }}"
+# MOUNT=PATH: where this host mounts a shared path, mapped back for jobs.
+CLUSTER_SHARED_MOUNTS="{% for e in cluster_nfs_exports if e.mount is defined and e.mount != e.path %}{{ e.mount }}={{ e.path }}{{ ' ' if not loop.last else '' }}{% endfor %}"
+CLUSTER_NODE_LOCAL_PATHS="/tmp /var/tmp /dev/shm /run {{ cluster_scratch_dir }}"
+CLUSTER_LOG_DIR=/shared/logs
+CLUSTER_SESSION_ROOT=/shared/tmp
+CLUSTER_DEFAULT_CPUS=1
+CLUSTER_DEFAULT_MEM=2G
+CLUSTER_RUN_DEFAULT_TIME=01:00:00
+CLUSTER_SUBMIT_DEFAULT_TIME=04:00:00
+# Refuse new jobs below this much free space on shared storage (0 = off).
+CLUSTER_MIN_FREE_GB={{ cluster_min_free_gb }}
+# Environment variables passed into jobs (only if set). Everything else,
+# including API keys and tokens, stays on the submit host. Add more per
+# job with --env NAME.
+CLUSTER_EXPORT_VARS="PATH HOME USER LOGNAME SHELL LANG LANGUAGE LC_ALL LC_CTYPE TERM TZ VIRTUAL_ENV CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONPATH LD_LIBRARY_PATH CLUSTER_SESSION_DIR"

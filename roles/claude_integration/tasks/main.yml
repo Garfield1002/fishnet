@@ -1,0 +1,34 @@
+---
+# Organisation-wide (managed) Claude Code files on Linux:
+#   /etc/claude-code/.claude/skills/<name>/SKILL.md   managed skill
+#   /etc/claude-code/CLAUDE.md                        managed memory (added to,
+#                                                     not replacing, user and project CLAUDE.md)
+# managed-settings.json is deliberately NOT written: user and project
+# settings, permissions and sandboxing stay as they are.
+- name: Create managed skill directory
+  ansible.builtin.file:
+    path: "{{ cluster_claude_managed_dir }}/.claude/skills/cluster-compute"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install cluster-compute skill
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../claude/skills/cluster-compute/SKILL.md"
+    dest: "{{ cluster_claude_managed_dir }}/.claude/skills/cluster-compute/SKILL.md"
+    owner: root
+    group: root
+    mode: "0644"
+
+# blockinfile keeps any other content an administrator put in the file.
+- name: Add cluster rules to managed CLAUDE.md
+  ansible.builtin.blockinfile:
+    path: "{{ cluster_claude_managed_dir }}/CLAUDE.md"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+    marker: "<!-- {mark} compute-cluster (managed by Ansible) -->"
+    block: "{{ lookup('ansible.builtin.file', role_path ~ '/../../claude/CLAUDE.md') }}"

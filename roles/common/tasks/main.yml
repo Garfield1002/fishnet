@@ -1,0 +1,119 @@
+---
+- name: Check supported distribution
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] in cluster_supported_distributions
+      - ansible_facts['distribution_major_version'] in cluster_supported_major_versions
+    fail_msg: >-
+      {{ inventory_hostname }} runs {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }}; supported:
+      {{ cluster_supported_distributions }} {{ cluster_supported_major_versions }}.
+    quiet: true
+
+# etckeeper (AVOID_COMMIT_BEFORE_INSTALL=1 on reef) refuses installs
+# while /etc has uncommitted changes. The deployment commits its own changes
+# before each installation (etckeeper_commit.yml); changes already pending
+# are someone's manual work and must be committed by them, not swept in.
+- name: Check /etc has no uncommitted changes (etckeeper)
+  ansible.builtin.shell: command -v etckeeper >/dev/null && etckeeper unclean
+  register: common_etc_unclean
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse to start with uncommitted /etc changes
+  ansible.builtin.assert:
+    that: common_etc_unclean.rc != 0
+    fail_msg: >-
+      /etc on {{ inventory_hostname }} has uncommitted changes, and etckeeper
+      would refuse the package installations. Review and commit them first:
+      sudo git -C /etc status; sudo etckeeper commit "<what changed>".
+      Then run the deployment again.
+    quiet: true
+
+- name: Check that the inventory name matches the short hostname
+  ansible.builtin.assert:
+    that: inventory_hostname == ansible_facts['hostname']
+    fail_msg: >-
+      Inventory name '{{ inventory_hostname }}' differs from the host's short
+      hostname '{{ ansible_facts['hostname'] }}'. Slurm identifies nodes by
+      hostname; rename one of them.
+    quiet: true
+
+- name: Check that cluster_ip is set and configured on the host
+  ansible.builtin.assert:
+    that:
+      - cluster_ip is defined
+      - cluster_ip in ansible_facts['all_ipv4_addresses']
+    fail_msg: "cluster_ip ({{ cluster_ip | default('undefined') }}) is not an address of {{ inventory_hostname }}."
+    quiet: true
+
+- name: Check cgroup v2 (unified hierarchy)
+  ansible.builtin.stat:
+    path: /sys/fs/cgroup/cgroup.controllers
+  register: common_cgroup2
+
+- name: Fail without cgroup v2
+  ansible.builtin.assert:
+    that: common_cgroup2.stat.exists
+    fail_msg: "cgroup v2 is required for Slurm resource enforcement."
+    quiet: true
+
+- name: Commit /etc before installing nftables, rsync, acl
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "nftables, rsync, acl"
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name: [nftables, rsync, acl]
+    state: present
+    cache_valid_time: 3600
+
+- name: Add cluster hosts to /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} compute-cluster hosts (managed by Ansible)"
+    backup: true
+    block: |
+      {% for h in groups['controller'] + groups['compute'] | default([]) | unique %}
+      {{ hostvars[h]['cluster_ip'] }}	{{ h }}
+      {% endfor %}
+
+- name: Detect running time synchronisation service
+  # One line per unit; any "active" means time is already synchronised
+  # (e.g. systemd-timesyncd on reef), and it is left alone.
+  ansible.builtin.command: systemctl is-active chrony.service systemd-timesyncd.service ntpsec.service  # noqa: command-instead-of-module
+  register: common_timesync
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Commit /etc before installing chrony
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "chrony"
+  when:
+    - cluster_manage_timesync
+    - "'active' not in common_timesync.stdout_lines"
+
+- name: Install chrony when no time synchronisation is active
+  ansible.builtin.apt:
+    name: chrony
+    state: present
+  when:
+    - cluster_manage_timesync
+    - "'active' not in common_timesync.stdout_lines"
+
+- name: Ensure chrony is running when we installed it
+  ansible.builtin.service:
+    name: chrony
+    state: started
+    enabled: true
+  when:
+    - cluster_manage_timesync
+    - "'active' not in common_timesync.stdout_lines"

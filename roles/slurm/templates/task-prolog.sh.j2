@@ -1,0 +1,12 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Runs as the job user before each task. Lines "export NAME=value" on stdout
+# are added to the task environment. Gives every job a private TMPDIR on
+# node-local scratch; epilog.sh removes it when the job ends.
+d="{{ cluster_scratch_dir }}/job/${SLURM_JOB_ID}"
+if mkdir -p -m 0700 "$d" 2>/dev/null && [ -O "$d" ] && [ ! -L "$d" ]; then
+    echo "export TMPDIR=$d"
+else
+    echo "export TMPDIR=/tmp"
+fi
+echo "export CLUSTER_SCRATCH={{ cluster_scratch_dir }}"

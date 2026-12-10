@@ -1,0 +1,515 @@
+#!/usr/bin/python3
+"""fishnet admin: web interface for the cluster, served by the controller.
+
+    cluster-admin [--config /etc/cluster/admin.json]
+
+Shows nodes, jobs, partitions, the fish names in use and the command that
+adds a desktop, and acts on them (drain/resume nodes, cancel/hold/release/requeue
+jobs, open/close partitions). Installed and started by the admin_ui role
+(cluster-admin.service, as the `slurm` user, which Slurm treats as an
+operator: no root needed). Also serves the desktop setup script at /setup
+(written by the role to /etc/cluster/setup.sh).
+
+No login: the page is meant for a trusted LAN. Requests are accepted only
+from the cluster network (and loopback), only for this server's own host
+names (against DNS rebinding), and actions need a custom header that
+browsers never send cross-site (against other web pages posting here).
+Standard library only.
+"""
+import argparse
+import ipaddress
+import json
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SLURM_TIMEOUT = 15
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+JOB_RE = re.compile(r"^[0-9]+(_[0-9]+)?$")
+ACTIVITY = deque(maxlen=100)
+ACTIVITY_LOCK = threading.Lock()
+
+
+def slurm(args):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=SLURM_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+    return r.returncode, r.stdout, r.stderr.strip()
+
+
+def parse_node(line):
+    kv = dict(re.findall(r"(\w[\w/:]*)=(\S*)", line))
+    # Reason holds spaces ("Reason=disk swap [admin@2026-12-10T10:00:00]").
+    m = re.search(r"\bReason=(.*?)(?: \[([^\]]*)\])?(?= \w[\w/:]*=|\s*$)", line)
+    reason, reason_by = (m.group(1), m.group(2)) if m else (None, None)
+
+    def num(key, conv=int):
+        try:
+            return conv(kv.get(key, "0"))
+        except ValueError:
+            return 0
+    cpus_reserved = num("CoreSpecCount") * max(num("ThreadsPerCore"), 1)
+    n = {
+        "name": kv.get("NodeName"), "state": kv.get("State", "?"), "addr": kv.get("NodeAddr"),
+        "partitions": [p for p in kv.get("Partitions", "").split(",") if p],
+        "cpus_total": num("CPUTot"), "cpus_alloc": num("CPUAlloc"), "cpus_reserved": cpus_reserved,
+        "mem_total_mb": num("RealMemory"), "mem_alloc_mb": num("AllocMem"),
+        "mem_reserved_mb": num("MemSpecLimit"), "mem_free_os_mb": num("FreeMem"),
+        "load": num("CPULoad", float), "weight": num("Weight"),
+        "version": kv.get("Version"), "boot_time": kv.get("BootTime"),
+        "reason": reason, "reason_by": reason_by,
+    }
+    n["cpus_free"] = max(n["cpus_total"] - n["cpus_reserved"] - n["cpus_alloc"], 0)
+    n["mem_free_mb"] = max(n["mem_total_mb"] - n["mem_reserved_mb"] - n["mem_alloc_mb"], 0)
+    return n
+
+
+JOB_FIELDS = ("id", "user", "partition", "state", "elapsed", "limit", "cpus", "mem", "where", "submitted", "name")
+
+
+def state(conf):
+    errors = []
+    rc, out, err = slurm(["scontrol", "-o", "show", "node"])
+    if rc != 0:
+        errors.append(f"scontrol: {err or 'failed'}")
+    nodes = [parse_node(line) for line in out.splitlines() if line.startswith("NodeName=")]
+    # Name last: it may contain '|'.
+    rc, out, err = slurm(["squeue", "-h", "-o", "%i|%u|%P|%T|%M|%l|%C|%m|%R|%V|%j"])
+    if rc != 0:
+        errors.append(f"squeue: {err or 'failed'}")
+    jobs = [dict(zip(JOB_FIELDS, line.split("|", len(JOB_FIELDS) - 1))) for line in out.splitlines()]
+    rc, out, err = slurm(["sinfo", "-h", "-o", "%P|%a|%l|%D|%N"])
+    if rc != 0:
+        errors.append(f"sinfo: {err or 'failed'}")
+    partitions = []
+    for line in out.splitlines():
+        p = dict(zip(("name", "avail", "max_time", "nodes", "nodelist"), line.split("|")))
+        p["default"] = p["name"].endswith("*")
+        p["name"] = p["name"].rstrip("*")
+        partitions.append(p)
+
+    in_slurm = {n["name"] for n in nodes}
+    inventory = conf.get("nodes", {})
+    names = conf.get("node_names", [])
+    nodes_named = set(inventory) | in_slurm
+    fish = [{"name": f, "addr": inventory.get(f)} for f in names if f in nodes_named]
+    others = sorted(nodes_named - set(names))
+    with ACTIVITY_LOCK:
+        activity = list(ACTIVITY)
+    return {
+        "cluster": conf.get("cluster_name", "cluster"), "controller": conf.get("controller"),
+        "setup_command": conf.get("setup_command"), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "nodes": sorted(nodes, key=lambda n: n["name"] or ""), "jobs": jobs, "partitions": partitions,
+        "fish": fish, "fish_free": len(names) - len(fish), "other_nodes": others, "activity": activity, "errors": errors,
+    }
+
+
+ACTIONS = {
+    "node": {
+        "drain": lambda n, b: ["scontrol", "update", f"nodename={n}", "state=drain",
+                               f"reason={b.get('reason') or 'drained from the admin page'}"],
+        "resume": lambda n, b: ["scontrol", "update", f"nodename={n}", "state=resume"],
+        "undrain": lambda n, b: ["scontrol", "update", f"nodename={n}", "state=undrain"],
+    },
+    "job": {
+        "cancel": lambda j, b: ["scancel", j],
+        "hold": lambda j, b: ["scontrol", "hold", j],
+        "release": lambda j, b: ["scontrol", "release", j],
+        "requeue": lambda j, b: ["scontrol", "requeue", j],
+    },
+    "partition": {
+        "up": lambda p, b: ["scontrol", "update", f"partitionname={p}", "state=up"],
+        "down": lambda p, b: ["scontrol", "update", f"partitionname={p}", "state=down"],
+    },
+}
+
+
+def act(kind, target, action, body, client):
+    if kind not in ACTIONS or action not in ACTIONS[kind]:
+        return HTTPStatus.NOT_FOUND, {"error": f"unknown action {kind}/{action}"}
+    if not (JOB_RE if kind == "job" else NAME_RE).match(target):
+        return HTTPStatus.BAD_REQUEST, {"error": f"invalid {kind} '{target}'"}
+    reason = str(body.get("reason", ""))[:200].replace("\n", " ").strip()
+    cmd = ACTIONS[kind][action](target, {"reason": reason})
+    rc, out, err = slurm(cmd)
+    ok = rc == 0
+    entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "client": client, "action": f"{action} {kind} {target}",
+             "reason": reason or None, "ok": ok, "message": (err or out).strip()[:300] or None}
+    with ACTIVITY_LOCK:
+        ACTIVITY.appendleft(entry)
+    print(f"{client}: {' '.join(cmd)} -> {'ok' if ok else 'FAILED: ' + (err or out)}", file=sys.stderr, flush=True)
+    if not ok:
+        return HTTPStatus.BAD_GATEWAY, {"error": err or out or f"{cmd[0]} failed"}
+    return HTTPStatus.OK, {"ok": True}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "cluster-admin"
+    conf = {}
+    networks = []
+    hosts = set()
+
+    def log_message(self, fmt, *args):  # only actions are logged (act)
+        pass
+
+    def client(self):
+        return self.client_address[0]
+
+    def allowed(self):
+        try:
+            ip = ipaddress.ip_address(self.client())
+        except ValueError:
+            return False
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if not (ip.is_loopback or any(ip in n for n in self.networks)):
+            self.send(HTTPStatus.FORBIDDEN, {"error": "not from the cluster network"})
+            return False
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in self.hosts:
+            self.send(HTTPStatus.MISDIRECTED_REQUEST, {"error": f"unknown host name '{host}'"})
+            return False
+        return True
+
+    def send(self, status, data, ctype="application/json"):
+        body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self.send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
+        elif path == "/api/state":
+            self.send(HTTPStatus.OK, state(self.conf))
+        elif path == "/setup":
+            try:
+                with open(self.conf.get("setup_script", "/etc/cluster/setup.sh"), "rb") as f:
+                    self.send(HTTPStatus.OK, f.read(), "text/x-shellscript; charset=utf-8")
+            except OSError:
+                self.send(HTTPStatus.NOT_FOUND, {"error": "no setup script: run make deploy"})
+        elif path == "/healthz":
+            self.send(HTTPStatus.OK, {"ok": True})
+        else:
+            self.send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        # A custom header forces a CORS preflight, which this server never
+        # answers: other sites cannot make a visitor's browser post here.
+        if self.headers.get("X-Fishnet") != "1":
+            self.send(HTTPStatus.FORBIDDEN, {"error": "missing X-Fishnet header"})
+            return
+        m = re.fullmatch(r"/api/(node|job|partition)/([^/]+)/([a-z]+)", self.path)
+        if not m:
+            self.send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 4096)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            self.send(HTTPStatus.BAD_REQUEST, {"error": "body must be a JSON object"})
+            return
+        self.send(*act(m.group(1), m.group(2), m.group(3), body, self.client()))
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # Bind even if the cluster address is not up yet at boot.
+        if hasattr(socket, "IP_FREEBIND") and self.address_family == socket.AF_INET:
+            self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_FREEBIND, 1)
+        super().server_bind()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--config", default="/etc/cluster/admin.json")
+    p.add_argument("--listen", help="address:port (default: from the configuration)")
+    args = p.parse_args()
+    with open(args.config) as f:
+        conf = json.load(f)
+    listen = args.listen or conf["listen"]
+    addr, port = listen.rsplit(":", 1)
+    Handler.conf = conf
+    Handler.networks = [ipaddress.ip_network(n) for n in conf.get("allowed_networks", [])]
+    Handler.hosts = {h.lower() for h in conf.get("host_names", [])} | {addr, "localhost", "127.0.0.1"}
+    srv = Server((addr, int(port)), Handler)
+    print(f"cluster-admin listening on http://{listen}/", file=sys.stderr, flush=True)
+    srv.serve_forever()
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fishnet</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #fff; --text: #1c2430; --muted: #66707d; --line: #e2e6eb;
+  --accent: #0f7b8a; --ok: #2f8a4f; --warn: #b7791f; --bad: #c0392b; --chip: #eef1f4;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #11161c; --panel: #19212a; --text: #e5eaf0; --muted: #94a0ad; --line: #2a3440;
+          --accent: #4fc3d0; --ok: #5cc27e; --warn: #e3ad4f; --bad: #ef6b5b; --chip: #232d38; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 18px; margin: 0; letter-spacing: .3px; }
+header .sub { color: var(--muted); font-size: 13px; }
+header .spacer { flex: 1; }
+main { max-width: 1200px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; overflow-x: auto; }
+h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+h2 .count { color: var(--muted); font-weight: normal; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .l { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .4px; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+tr:last-child td { border-bottom: 0; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.state { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--chip); white-space: nowrap; }
+.s-ok { color: var(--ok); } .s-warn { color: var(--warn); } .s-bad { color: var(--bad); }
+.bar { position: relative; height: 6px; border-radius: 3px; background: var(--chip); min-width: 90px; margin-top: 3px; overflow: hidden; }
+.bar > span { position: absolute; top: 0; bottom: 0; }
+.bar .res { background: var(--muted); opacity: .35; }
+.bar .use { background: var(--accent); }
+button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--chip); color: var(--text); cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--accent); }
+button.danger:hover { border-color: var(--bad); color: var(--bad); }
+button:disabled { opacity: .5; cursor: wait; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.cmd { display: flex; gap: 8px; align-items: center; }
+.cmd code { flex: 1; padding: 10px 12px; border-radius: 8px; background: var(--chip); font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; white-space: nowrap; }
+.pond { display: flex; flex-wrap: wrap; gap: 6px; }
+.fish { padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); }
+.fish.used { background: var(--accent); color: var(--panel); border-color: var(--accent); font-weight: 600; }
+.filters { display: flex; gap: 8px; margin-left: auto; font-weight: normal; }
+select, input { font: inherit; font-size: 12px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+#toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--panel); padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; }
+#toast.show { opacity: 1; }
+#toast.err { background: var(--bad); color: #fff; }
+.errors { border-color: var(--bad); color: var(--bad); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.dot.stale { background: var(--warn); }
+@media (max-width: 700px) { .hide-sm { display: none; } header { padding: 12px; } main { padding: 10px; } }
+</style>
+</head>
+<body>
+<header>
+  <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M4 16c4-6 10-8 15-7l6-5v7c2 1.5 3 3 3 5s-1 3.5-3 5v7l-6-5c-5 1-11-1-15-7zm19-1.5a1.5 1.5 0 1 0 0-.01z"/></svg>
+  <div><h1 id="title">fishnet</h1><div class="sub" id="sub">loading…</div></div>
+  <div class="spacer"></div>
+  <span class="dot" id="live" title="live"></span>
+</header>
+<main>
+  <section id="errors" class="errors" hidden></section>
+  <div class="tiles" id="tiles"></div>
+  <section>
+    <h2>Add a desktop</h2>
+    <div class="muted small" style="margin-bottom:8px">On a fresh Debian 13 desktop on the cluster LAN, as root. It gets a random free fish name.</div>
+    <div class="cmd"><code id="setup"></code><button id="copy">Copy</button></div>
+  </section>
+  <section>
+    <h2>Nodes <span class="count" id="nodes-count"></span></h2>
+    <table><thead><tr><th>Node</th><th>State</th><th>CPU free / total</th><th>Memory free / total</th><th class="hide-sm">Load</th><th class="hide-sm">Partitions</th><th></th></tr></thead>
+    <tbody id="nodes"></tbody></table>
+  </section>
+  <section>
+    <h2>Jobs <span class="count" id="jobs-count"></span>
+      <span class="filters"><select id="f-state"><option value="">all states</option></select><select id="f-user"><option value="">all users</option></select></span></h2>
+    <table><thead><tr><th>Job</th><th>User</th><th>Name</th><th>State</th><th>CPU</th><th class="hide-sm">Mem</th><th class="hide-sm">Time / limit</th><th>Node / reason</th><th></th></tr></thead>
+    <tbody id="jobs"></tbody></table>
+  </section>
+  <section>
+    <h2>Partitions</h2>
+    <table><thead><tr><th>Partition</th><th>State</th><th>Max time</th><th>Nodes</th><th></th></tr></thead><tbody id="parts"></tbody></table>
+  </section>
+  <section>
+    <h2>Fish names <span class="count" id="fish-count"></span></h2>
+    <div class="pond" id="pond"></div>
+    <div class="muted small" id="others" style="margin-top:8px"></div>
+  </section>
+  <section>
+    <h2>Activity <span class="count">(since the service started)</span></h2>
+    <table><tbody id="activity"></tbody></table>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const gib = (mb) => (mb / 1024).toFixed(mb >= 10240 ? 0 : 1);
+let last = null, busy = false, lastOk = 0;
+
+function toast(msg, err) {
+  const t = $("toast"); t.textContent = msg; t.className = "show" + (err ? " err" : "");
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = "", err ? 6000 : 2500);
+}
+
+function stateClass(s) {
+  s = s.toUpperCase();
+  if (/DOWN|FAIL|NOT_RESPONDING|\*|INVAL/.test(s)) return "s-bad";
+  if (/DRAIN|MAINT|RESERVED|COMPLETING|REBOOT|PENDING|HELD|SUSPEND|POWER/.test(s)) return "s-warn";
+  return "s-ok";
+}
+
+function bar(total, reserved, used) {
+  if (!total) return "";
+  const r = 100 * reserved / total, u = 100 * used / total;
+  return `<div class="bar"><span class="res" style="left:0;width:${r}%"></span><span class="use" style="left:${r}%;width:${u}%"></span></div>`;
+}
+
+async function post(path, body, label) {
+  if (busy) return;
+  busy = true; document.querySelectorAll("button[data-act]").forEach((b) => b.disabled = true);
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Fishnet": "1"}, body: JSON.stringify(body || {})});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || r.statusText);
+    toast(label + ": done");
+  } catch (e) { toast(label + ": " + e.message, true); }
+  busy = false; refresh();
+}
+
+function act(kind, target, action) {
+  const label = `${action} ${kind} ${target}`;
+  let body = {};
+  if (kind === "node" && action === "drain") {
+    const reason = prompt(`Drain ${target}: running jobs finish, no new jobs start.\nReason:`, "maintenance");
+    if (reason === null) return;
+    body.reason = reason;
+  } else if (kind === "job" && action === "cancel") {
+    if (!confirm(`Cancel job ${target}?`)) return;
+  } else if (kind === "job" && action === "requeue") {
+    if (!confirm(`Requeue job ${target}? It is stopped and starts again from the beginning.`)) return;
+  } else if (kind === "partition" && action === "down") {
+    if (!confirm(`Close partition ${target}? Running jobs continue; new jobs are refused.`)) return;
+  }
+  post(`api/${kind}/${encodeURIComponent(target)}/${action}`, body, label);
+}
+
+function btn(kind, target, action, text, danger) {
+  return `<button data-act data-k="${esc(kind)}" data-t="${esc(target)}" data-a="${esc(action)}"${danger ? ' class="danger"' : ""}>${esc(text)}</button>`;
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-act]");
+  if (b) act(b.dataset.k, b.dataset.t, b.dataset.a);
+});
+
+function fillSelect(sel, values) {
+  const cur = sel.value, first = sel.options[0].outerHTML;
+  sel.innerHTML = first + [...values].sort().map((v) => `<option${v === cur ? " selected" : ""}>${esc(v)}</option>`).join("");
+}
+
+function render(d) {
+  $("title").textContent = "fishnet · " + d.cluster;
+  $("sub").textContent = `controller ${d.controller} · updated ${d.time.slice(11)}`;
+  $("errors").hidden = !d.errors.length;
+  $("errors").innerHTML = d.errors.map(esc).join("<br>");
+  $("setup").textContent = d.setup_command || "";
+
+  const N = d.nodes, J = d.jobs;
+  const up = N.filter((n) => stateClass(n.state) !== "s-bad").length;
+  const cpuFree = N.reduce((a, n) => a + n.cpus_free, 0), cpuAll = N.reduce((a, n) => a + n.cpus_total - n.cpus_reserved, 0);
+  const memFree = N.reduce((a, n) => a + n.mem_free_mb, 0), memAll = N.reduce((a, n) => a + n.mem_total_mb - n.mem_reserved_mb, 0);
+  const running = J.filter((j) => j.state === "RUNNING").length, pending = J.filter((j) => j.state === "PENDING").length;
+  $("tiles").innerHTML = [
+    [`${up}/${N.length}`, "nodes up"], [`${cpuFree}/${cpuAll}`, "CPUs free"], [`${gib(memFree)}/${gib(memAll)}`, "GiB free"],
+    [running, "jobs running"], [pending, "jobs pending"],
+  ].map(([v, l]) => `<div class="tile"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
+
+  $("nodes-count").textContent = `(${N.length})`;
+  $("nodes").innerHTML = N.map((n) => {
+    const s = n.state.toUpperCase(), drained = /DRAIN/.test(s), down = /DOWN/.test(s);
+    const acts = (drained || down ? btn("node", n.name, "resume", "Resume") : btn("node", n.name, "drain", "Drain", true));
+    return `<tr><td><b>${esc(n.name)}</b><div class="muted small">${esc(n.addr || "")}</div></td>
+      <td><span class="state ${stateClass(s)}">${esc(n.state)}</span>${n.reason ? `<div class="muted small">${esc(n.reason)}${n.reason_by && !/^slurm@/.test(n.reason_by) ? " · " + esc(n.reason_by.split("@")[0]) : ""}</div>` : ""}</td>
+      <td>${n.cpus_free} / ${n.cpus_total}${bar(n.cpus_total, n.cpus_reserved, n.cpus_alloc)}</td>
+      <td>${gib(n.mem_free_mb)} / ${gib(n.mem_total_mb)} GiB${bar(n.mem_total_mb, n.mem_reserved_mb, n.mem_alloc_mb)}</td>
+      <td class="hide-sm">${n.load.toFixed(2)}</td><td class="hide-sm muted">${esc(n.partitions.join(", "))}</td>
+      <td><div class="actions">${acts}</div></td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="muted">No compute node yet: run the command above on a desktop.</td></tr>`;
+
+  fillSelect($("f-state"), new Set(J.map((j) => j.state)));
+  fillSelect($("f-user"), new Set(J.map((j) => j.user)));
+  const fs = $("f-state").value, fu = $("f-user").value;
+  const shown = J.filter((j) => (!fs || j.state === fs) && (!fu || j.user === fu));
+  $("jobs-count").textContent = `(${shown.length}${shown.length !== J.length ? " of " + J.length : ""})`;
+  $("jobs").innerHTML = shown.map((j) => {
+    const acts = [];
+    if (j.state === "PENDING") acts.push(/held/i.test(j.where) ? btn("job", j.id, "release", "Release") : btn("job", j.id, "hold", "Hold"));
+    if (j.state === "RUNNING") acts.push(btn("job", j.id, "requeue", "Requeue"));
+    acts.push(btn("job", j.id, "cancel", "Cancel", true));
+    return `<tr><td>${esc(j.id)}</td><td>${esc(j.user)}</td><td title="${esc(j.name)}">${esc(j.name.length > 28 ? j.name.slice(0, 27) + "…" : j.name)}</td>
+      <td><span class="state ${stateClass(j.state)}">${esc(j.state)}</span></td><td>${esc(j.cpus)}</td><td class="hide-sm">${esc(j.mem)}</td>
+      <td class="hide-sm">${esc(j.elapsed)} / ${esc(j.limit)}</td><td class="muted">${esc(j.where)}</td><td><div class="actions">${acts.join("")}</div></td></tr>`;
+  }).join("") || `<tr><td colspan="9" class="muted">No jobs.</td></tr>`;
+
+  $("parts").innerHTML = d.partitions.map((p) => `<tr><td><b>${esc(p.name)}</b>${p.default ? ' <span class="muted small">default</span>' : ""}</td>
+    <td><span class="state ${p.avail === "up" ? "s-ok" : "s-bad"}">${esc(p.avail)}</span></td><td>${esc(p.max_time)}</td>
+    <td>${esc(p.nodes)} <span class="muted small">${esc(p.nodelist)}</span></td>
+    <td><div class="actions">${p.avail === "up" ? btn("partition", p.name, "down", "Close", true) : btn("partition", p.name, "up", "Open")}</div></td></tr>`).join("");
+
+  $("fish-count").textContent = `(${d.fish.length} swimming, ${d.fish_free} free)`;
+  $("pond").innerHTML = d.fish.map((f) => `<span class="fish used" title="${esc(f.addr || "in Slurm")}">${esc(f.name)}</span>`).join("")
+    || '<span class="muted small">No fish yet.</span>';
+  $("others").textContent = d.other_nodes.length ? "Other nodes: " + d.other_nodes.join(", ") : "";
+
+  $("activity").innerHTML = d.activity.map((a) => `<tr><td class="muted small" style="white-space:nowrap">${esc(a.time)}</td>
+    <td>${esc(a.action)}${a.reason ? ` <span class="muted">(${esc(a.reason)})</span>` : ""}</td><td class="muted small">${esc(a.client)}</td>
+    <td>${a.ok ? '<span class="s-ok">ok</span>' : `<span class="s-bad" title="${esc(a.message)}">failed</span>`}</td></tr>`).join("")
+    || `<tr><td class="muted">Nothing yet.</td></tr>`;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("api/state", {cache: "no-store"});
+    if (!r.ok) throw new Error(r.statusText);
+    last = await r.json(); lastOk = Date.now(); render(last);
+  } catch (e) { /* keep the last view; the dot turns amber */ }
+  $("live").className = "dot" + (Date.now() - lastOk > 15000 ? " stale" : "");
+}
+$("f-state").onchange = $("f-user").onchange = () => last && render(last);
+$("copy").onclick = async () => {
+  const text = $("setup").textContent;
+  try { await navigator.clipboard.writeText(text); toast("Copied"); }
+  catch { const r = document.createRange(); r.selectNodeContents($("setup")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Selected: press Ctrl+C"); }
+};
+refresh(); setInterval(refresh, 5000);
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    main()

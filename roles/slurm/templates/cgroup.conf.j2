@@ -1,0 +1,9 @@
+# {{ ansible_managed }}
+CgroupPlugin=cgroup/v2
+ConstrainCores={{ 'yes' if slurm_cgroup_constrain_cores else 'no' }}
+ConstrainRAMSpace={{ 'yes' if slurm_cgroup_constrain_ram else 'no' }}
+ConstrainSwapSpace={{ 'yes' if slurm_cgroup_constrain_ram else 'no' }}
+AllowedSwapSpace=0
+{% if slurm_cgroup_ignore_systemd %}
+IgnoreSystemd=yes
+{% endif %}

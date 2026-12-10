@@ -1,0 +1,25 @@
+---
+# Defaults for compute nodes; override per host in the inventory.
+slurm_partitions_member: [desktops]
+# Lower weight = preferred by the scheduler.
+slurm_weight: 10
+# Reserved for the OS, interactive users and Claude Code sessions. Slurm
+# never schedules jobs on these cores / this memory (CoreSpecCount,
+# MemSpecLimit).
+slurm_reserved_cores: 2
+slurm_reserved_memory_mb: 6144
+slurm_features: []
+# Limit processes started outside Slurm (logins, Claude Code) so they cannot
+# take memory promised to jobs: systemd user.slice MemoryHigh/MemoryMax.
+# The cap covers EVERYTHING in user.slice together: the person at the desk
+# (desktop session, browser, IDE), every Claude Code session (~0.5-1 GB
+# each) and admin ssh logins. On a desktop someone works at, raise
+# slurm_reserved_memory_mb for that host (e.g. 16384) rather than only these:
+# memory above the reservation is promised to jobs.
+compute_limit_user_slice: true
+compute_user_slice_memory_high_mb: "{{ (slurm_reserved_memory_mb * 0.9) | int }}"
+compute_user_slice_memory_max_mb: "{{ slurm_reserved_memory_mb }}"
+# A sleeping desktop is a dead node for Slurm (GNOME and its login screen
+# suspend after ~15-20 min idle): mask the sleep targets, so suspend and
+# hibernate (idle, menu, lid) do nothing. The screen still blanks and locks.
+compute_prevent_sleep: true

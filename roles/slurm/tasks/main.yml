@@ -1,0 +1,78 @@
+---
+- name: Commit /etc before installing slurm-client
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "slurm-client"
+
+- name: Install Slurm client commands (all nodes)
+  ansible.builtin.apt:
+    name: slurm-client
+    state: present
+
+- name: Commit /etc before installing slurmctld
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "slurmctld"
+  when: inventory_hostname in groups['controller']
+
+- name: Install slurmctld (controller)
+  ansible.builtin.apt:
+    name: slurmctld
+    state: present
+  when: inventory_hostname in groups['controller']
+
+- name: Commit /etc before installing slurmd
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: etckeeper_commit
+  vars:
+    etckeeper_for: "slurmd"
+  when: inventory_hostname in groups['compute']
+
+- name: Install slurmd (compute nodes)
+  ansible.builtin.apt:
+    name: slurmd
+    state: present
+  when: inventory_hostname in groups['compute']
+
+- name: Hardware discovery (compute nodes)
+  ansible.builtin.include_tasks: discover.yml
+  when: inventory_hostname in groups['compute']
+
+- name: Check every compute node has hardware facts
+  ansible.builtin.assert:
+    that: hostvars[item]['slurm_hw'] is defined
+    fail_msg: >-
+      No hardware facts for {{ item }}. Run the play without --limit once (or
+      include {{ item }}) so `slurmd -C` can be read and cached.
+    quiet: true
+  loop: "{{ groups['compute'] | default([]) }}"
+  run_once: true
+
+- name: Install slurm.conf and cgroup.conf
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/slurm/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+  loop: [slurm.conf, cgroup.conf]
+  notify:
+    - Restart slurmctld
+    - Restart slurmd
+
+- name: Configure the controller
+  ansible.builtin.include_tasks: controller.yml
+  when: inventory_hostname in groups['controller']
+
+- name: Configure compute nodes
+  ansible.builtin.include_tasks: compute.yml
+  when: inventory_hostname in groups['compute']
+
+- name: Install cluster CLI
+  ansible.builtin.include_tasks: cli.yml

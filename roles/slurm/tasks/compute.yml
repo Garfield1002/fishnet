@@ -1,0 +1,89 @@
+---
+# pasta gives cluster-run jobs a private localhost with normal outside access,
+# where the submit host's localhost ports are forwarded (scripts/cluster).
+- name: Install pasta (network for cluster-run forwarding)
+  ansible.builtin.apt:
+    name: passt
+    state: present
+
+- name: Create node-local scratch
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "1777"
+  loop:
+    - "{{ cluster_scratch_dir }}"
+    - "{{ cluster_scratch_dir }}/job"
+
+- name: Expire old scratch files
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/cluster-scratch.conf
+    content: |
+      # Managed by Ansible (compute-cluster): remove scratch files unused for {{ cluster_scratch_max_age }}.
+      d {{ cluster_scratch_dir }} 1777 root root {{ cluster_scratch_max_age }}
+      d {{ cluster_scratch_dir }}/job 1777 root root {{ cluster_scratch_max_age }}
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install job prolog/epilog scripts (TMPDIR, links to shared homes)
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/slurm/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [prolog.sh, task-prolog.sh, epilog.sh]
+
+- name: Create user.slice drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/user.slice.d
+    state: directory
+    mode: "0755"
+  when: compute_limit_user_slice | bool
+
+- name: Check the user.slice limits
+  ansible.builtin.assert:
+    that:
+      - compute_user_slice_memory_high_mb | int <= compute_user_slice_memory_max_mb | int
+      - compute_user_slice_memory_max_mb | int >= 2048
+    fail_msg: >-
+      user.slice limits on {{ inventory_hostname }}: MemoryHigh
+      {{ compute_user_slice_memory_high_mb }}M must not exceed MemoryMax
+      {{ compute_user_slice_memory_max_mb }}M, and MemoryMax must be at least
+      2048M or logins (including the admin's) get OOM-killed.
+    quiet: true
+  when: compute_limit_user_slice | bool
+
+- name: Limit memory of processes outside Slurm (user.slice)
+  ansible.builtin.template:
+    src: user-slice.conf.j2
+    dest: /etc/systemd/system/user.slice.d/50-cluster.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: compute_limit_user_slice | bool
+  notify: Reload systemd
+
+- name: Prevent suspend and hibernation (a sleeping node is a dead node)
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    masked: true
+  loop: [sleep.target, suspend.target, hibernate.target, hybrid-sleep.target, suspend-then-hibernate.target]
+  when: compute_prevent_sleep | default(true) | bool
+
+- name: Create slurmd spool directory
+  ansible.builtin.file:
+    path: /var/lib/slurm/slurmd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure slurmd is running
+  ansible.builtin.service:
+    name: slurmd
+    state: started
+    enabled: true

@@ -1,0 +1,8 @@
+---
+profile: production
+exclude_paths:
+  - collections/
+  - .facts_cache/
+  - tests/container/.state/
+skip_list:
+  - var-naming[no-role-prefix]   # cluster-wide variables are shared between roles on purpose

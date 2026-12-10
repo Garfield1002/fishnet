@@ -1,0 +1,27 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Runs as root on each node when a job ends: removes the job's TMPDIR and,
+# after the user's last job on the node, the links prolog.sh created.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${SLURM_JOB_ID:-}" in ''|*[!0-9]*) exit 0 ;; esac
+rm -rf --one-file-system -- "{{ cluster_scratch_dir }}/job/${SLURM_JOB_ID}"
+refs=/run/cluster-links
+[ -d "$refs" ] || exit 0
+exec 9>"$refs/.lock"
+flock 9
+u=${SLURM_JOB_USER:-}
+case "$u" in
+    ''|.*|*/*) ;;
+    *) rm -f "$refs/$u/$SLURM_JOB_ID"; rmdir "$refs/$u" 2>/dev/null ;;
+esac
+# Every link of a user without a running job here (also those left by a
+# reboot, which empties /run).
+{% for e in cluster_nfs_exports if e.mount is defined and e.mount != e.path %}
+for link in {{ e.path }}/*; do
+    [ -L "$link" ] || continue
+    name=${link##*/}
+    [ "$(readlink "$link")" = "{{ e.mount }}/$name" ] || continue
+    [ -d "$refs/$name" ] || rm -f "$link"
+done
+{% endfor %}
+exit 0

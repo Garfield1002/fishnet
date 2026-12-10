@@ -1,0 +1,12 @@
+{% set compute = groups['compute'] | default([]) %}
+{{ {
+  "cluster_name": cluster_name,
+  "controller": inventory_hostname,
+  "listen": cluster_ip ~ ":" ~ cluster_admin_port,
+  "allowed_networks": [cluster_network_cidr] + cluster_admin_extra_networks,
+  "host_names": ([inventory_hostname, ansible_facts['fqdn'], cluster_ip] + cluster_admin_host_names) | unique,
+  "node_names": cluster_node_names or (lookup('file', role_path ~ '/../../names/fish.txt').splitlines() | reject('match', '#') | list),
+  "setup_script": "/etc/cluster/setup.sh",
+  "nodes": dict(compute | zip(compute | map('extract', hostvars, 'cluster_ip'))),
+  "setup_command": cluster_admin_setup_command,
+} | to_nice_json(indent=2) }}

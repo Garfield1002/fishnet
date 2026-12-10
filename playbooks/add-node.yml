@@ -1,0 +1,35 @@
+---
+# Add new compute node(s): put them in the inventory, then
+#   make add-node NODE=desktop02
+# Checks the new node first, then runs the normal deployment on every host
+# (slurm.conf and the NFS export list change on all of them).
+- name: Pre-flight checks on the new node
+  # Without -e node=... this play targets localhost and fails, which stops the run.
+  hosts: "{{ node | default('localhost') }}"
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Check a node was given
+      ansible.builtin.assert:
+        that: node is defined
+        fail_msg: "usage: ansible-playbook playbooks/add-node.yml -e node=<inventory name>"
+        quiet: true
+
+    - name: Check the node is in the compute group
+      ansible.builtin.assert:
+        that: inventory_hostname in groups['compute']
+        fail_msg: "{{ inventory_hostname }} must be listed under 'compute' in the inventory."
+        quiet: true
+
+    # Ports cannot be probed yet: the controller's firewall learns the new
+    # node only during the deployment below.
+    - name: Check the controller's cluster address is routable from the node
+      ansible.builtin.command: ip route get {{ hostvars[slurm_controller_host]['cluster_ip'] }}
+      changed_when: false
+      check_mode: false
+
+- name: Deploy
+  ansible.builtin.import_playbook: deploy.yml
+
+- name: Verify
+  ansible.builtin.import_playbook: verify.yml

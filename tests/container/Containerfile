@@ -1,0 +1,14 @@
+# Debian 13 with systemd, used to test the playbooks without touching real
+# machines. NOT a production image.
+FROM docker.io/library/debian:trixie
+ENV container=podman
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        systemd systemd-sysv dbus python3 sudo procps iproute2 nftables ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && systemctl mask systemd-logind.service getty.target console-getty.service \
+    # Stand-in for the site directory (SSSD): same test accounts on every node.
+    && groupadd -g 5000 researchers \
+    && useradd -M -d /home/alice -u 5001 -g researchers -s /bin/bash alice \
+    && useradd -M -d /home/bob -u 5002 -g researchers -s /bin/bash bob
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

@@ -1,0 +1,31 @@
+---
+# Hardware is read with `slurmd -C`. Values can be overridden per host
+# with slurm_cpus/slurm_sockets/slurm_cores_per_socket/
+# slurm_threads_per_core/slurm_real_memory_mb.
+- name: Read hardware with slurmd -C
+  ansible.builtin.command: slurmd -C
+  register: slurm_hw_raw
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Record hardware facts
+  vars:
+    kv: >-
+      {{ dict(slurm_hw_raw.stdout_lines[0] | default('') | split(' ')
+              | select('search', '=') | map('split', '=', 1)) }}
+    from_slurmd: "{{ slurm_hw_raw.rc == 0 and 'CPUs' in kv }}"
+  ansible.builtin.set_fact:
+    cacheable: true
+    slurm_hw:
+      cpus: "{{ slurm_cpus | default(kv.CPUs if from_slurmd else ansible_facts['processor_vcpus']) | int }}"
+      sockets: "{{ slurm_sockets | default(kv.SocketsPerBoard if from_slurmd else ansible_facts['processor_count']) | int }}"
+      cores_per_socket: "{{ slurm_cores_per_socket | default(kv.CoresPerSocket if from_slurmd else ansible_facts['processor_cores']) | int }}"
+      threads_per_core: "{{ slurm_threads_per_core | default(kv.ThreadsPerCore if from_slurmd else ansible_facts['processor_threads_per_core']) | int }}"
+      # Keep a 2 % margin: a node reporting less memory than configured is drained.
+      real_memory_mb: "{{ slurm_real_memory_mb | default(((kv.RealMemory if from_slurmd else ansible_facts['memtotal_mb']) | int * 0.98) | int) | int }}"
+      source: "{{ 'slurmd -C' if from_slurmd else 'ansible facts' }}"
+
+- name: Show discovered hardware
+  ansible.builtin.debug:
+    var: slurm_hw

@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Cluster admin web page (http://{{ cluster_ip }}:{{ cluster_admin_port }}/)
+After=network-online.target slurmctld.service
+Wants=network-online.target
+
+[Service]
+User=slurm
+Group=slurm
+ExecStart={{ cluster_cli_prefix }}/sbin/cluster-admin --config /etc/cluster/admin.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
